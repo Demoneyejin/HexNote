@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -1179,5 +1180,38 @@ func TestKeepEditBaseMakesPublishReportConflict(t *testing.T) {
 	}
 	if _, err := ta.PublishDocument(doc.ID); err == nil {
 		t.Error("a later timestamp must not clear the conflict")
+	}
+}
+
+// TestImageAssetID locks in content-addressed image names: different images
+// never share an id even with the same filename, the same image always does,
+// and ids stay safe inside markdown links and imagePathRe.
+func TestImageAssetID(t *testing.T) {
+	a, b := []byte("first image bytes"), []byte("second image bytes")
+
+	if imageAssetID("image.png", a) == imageAssetID("image.png", b) {
+		t.Fatal("different images with the same filename must get different ids")
+	}
+	if imageAssetID("image.png", a) != imageAssetID("image.png", a) {
+		t.Fatal("same image must get the same id")
+	}
+
+	// Re-pasting a stored image (blob named after its id) keeps the id.
+	id := imageAssetID("My Shot (2).PNG", a)
+	if again := imageAssetID(id, a); again != id {
+		t.Fatalf("re-upload changed id: %q -> %q", id, again)
+	}
+
+	for _, name := range []string{"My Shot (2).PNG", `..\..\evil.png`, "../x.jpg", "", ".", "noext", "a b.weird-extension"} {
+		got := imageAssetID(name, a)
+		if !regexp.MustCompile(`^img-[A-Za-z0-9._-]+-[0-9a-f]{8}\.[a-z0-9]{1,5}$`).MatchString(got) {
+			t.Errorf("imageAssetID(%q) = %q: unsafe or malformed", name, got)
+		}
+		if strings.Contains(got, "..") {
+			t.Errorf("imageAssetID(%q) = %q contains ..", name, got)
+		}
+	}
+	if got := imageAssetID("My Shot (2).PNG", a); !strings.HasPrefix(got, "img-My-Shot-2-") || !strings.HasSuffix(got, ".png") {
+		t.Errorf("unexpected readable form: %q", got)
 	}
 }
