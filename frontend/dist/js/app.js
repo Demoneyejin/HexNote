@@ -1045,24 +1045,27 @@
                     // If this is an internal ProseMirror drag (moved=true), let it handle natively
                     if (moved) return false;
                     // Handle image files dropped from OS
-                    if (event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files.length) {
-                        handleImageFiles(event.dataTransfer.files, view, event);
-                        return true;
-                    }
-                    return false;
+                    var files = imageFilesOf(event.dataTransfer && event.dataTransfer.files);
+                    if (!files.length) return false;
+                    event.preventDefault();
+                    // Insert where the files were dropped, not wherever the cursor was.
+                    var hit = view.posAtCoords({ left: event.clientX, top: event.clientY });
+                    handleImageFiles(files, hit ? hit.pos : null);
+                    return true;
                 },
                 handlePaste: function (view, event) {
-                    var items = event.clipboardData && event.clipboardData.items;
-                    if (items) {
-                        for (var i = 0; i < items.length; i++) {
-                            if (items[i].type.indexOf('image') === 0) {
-                                event.preventDefault();
-                                uploadAndInsertImage(items[i].getAsFile());
-                                return true;
-                            }
+                    var items = (event.clipboardData && event.clipboardData.items) || [];
+                    var files = [];
+                    for (var i = 0; i < items.length; i++) {
+                        if (items[i].kind === 'file' && items[i].type.indexOf('image/') === 0) {
+                            var f = items[i].getAsFile();
+                            if (f) files.push(f);
                         }
                     }
-                    return false;
+                    if (!files.length) return false;
+                    event.preventDefault();
+                    handleImageFiles(files, null);
+                    return true;
                 },
             },
         });
@@ -1156,18 +1159,36 @@
         document.getElementById('history-preview-content').classList.toggle('hidden', !!text);
     }
 
-    async function uploadAndInsertImage(file) {
-        var url = await uploadImageBlob(file);
-        if (url && editor) {
-            editor.chain().focus().setImage({ src: url, alt: file.name || 'image' }).run();
-        }
+    function imageFilesOf(fileList) {
+        return Array.prototype.filter.call(fileList || [], function (f) {
+            return f && f.type && f.type.indexOf('image/') === 0;
+        });
     }
 
-    async function handleImageFiles(files, view, event) {
+    // Upload every image, then insert them all in ONE transaction.
+    //
+    // Why not setImage() per file: TipTap places the selection after an
+    // inserted block with Selection.near(end, -1), which for an image resolves
+    // to a NodeSelection on the image just inserted — so the next setImage()
+    // replaced it, and a multi-file drop ended up showing only the last image.
+    //
+    // pos: document position to insert at (drop point), or null for the cursor.
+    // A NodeSelection (e.g. a selected image) is inserted after, not replaced.
+    async function handleImageFiles(files, pos) {
+        files = imageFilesOf(files);
+        var nodes = [];
+        // Sequential on purpose: identical files map to the same asset id on the
+        // backend, and parallel UploadImage calls could race on creating it.
         for (var i = 0; i < files.length; i++) {
-            if (!files[i].type.startsWith('image/')) continue;
-            await uploadAndInsertImage(files[i]);
+            var url = await uploadImageBlob(files[i]);
+            if (url) nodes.push({ type: 'image', attrs: { src: url, alt: files[i].name || 'image' } });
         }
+        if (!nodes.length || !editor) return;
+
+        var docSize = editor.state.doc.content.size;
+        var at = (typeof pos === 'number') ? pos : editor.state.selection.to;
+        at = Math.max(0, Math.min(at, docSize));
+        editor.chain().focus().insertContentAt(at, nodes).run();
     }
 
     async function uploadImageBlob(blob) {
@@ -1231,7 +1252,8 @@
                         var input = document.createElement('input');
                         input.type = 'file';
                         input.accept = 'image/*';
-                        input.onchange = function () { if (input.files[0]) uploadAndInsertImage(input.files[0]); };
+                        input.multiple = true;
+                        input.onchange = function () { handleImageFiles(input.files, null); };
                         input.click();
                     }
                 },

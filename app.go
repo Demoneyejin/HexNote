@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1251,39 +1253,17 @@ func (a *App) UploadImage(base64Data string, filename string) (string, error) {
 
 	dataDir := a.appDataDir
 
-	// Sanitize filename: strip path separators, use only the base name
-	safeFilename := filepath.Base(filename)
-	safeFilename = strings.ReplaceAll(safeFilename, "..", "")
-	safeFilename = strings.ReplaceAll(safeFilename, "/", "")
-	safeFilename = strings.ReplaceAll(safeFilename, "\\", "")
-	if safeFilename == "" || safeFilename == "." {
-		safeFilename = "image.png"
-	}
-
-	// Ensure filename has an extension
-	if filepath.Ext(safeFilename) == "" {
-		safeFilename += ".png"
-	}
-
-	// Generate unique filename — avoid doubling the img- prefix when the
-	// editor pastes an already-uploaded image (blob name = "img-foo.jpg").
-	dashName := strings.ReplaceAll(safeFilename, " ", "-")
-	var id string
-	if strings.HasPrefix(dashName, "img-") {
-		id = dashName
-	} else {
-		id = "img-" + dashName
-	}
-	asset, _ := a.db.GetImageAsset(ws.ID, id)
-	if asset != nil {
-		// Already exists, reuse the name
-		return "/images/" + ws.ID + "/" + id, nil
-	}
-
-	// Decode base64
+	// Decode first: the asset id is derived from the bytes, not just the name.
 	data, err := base64.StdEncoding.DecodeString(base64Data)
 	if err != nil {
 		return "", fmt.Errorf("decode image: %w", err)
+	}
+
+	id := imageAssetID(filename, data)
+	asset, _ := a.db.GetImageAsset(ws.ID, id)
+	if asset != nil {
+		// Same name stem + same content already stored — reuse it.
+		return "/images/" + ws.ID + "/" + id, nil
 	}
 
 	// Save to local cache
@@ -1326,6 +1306,45 @@ func (a *App) UploadImage(base64Data string, filename string) (string, error) {
 	// Images stay local until the document is published.
 	// PublishDocument calls publishReferencedImages to upload them to Drive.
 	return "/images/" + ws.ID + "/" + id, nil
+}
+
+var (
+	unsafeImageNameRe = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
+	imageExtRe        = regexp.MustCompile(`^\.[a-z0-9]{1,5}$`)
+)
+
+// imageAssetID builds the stored name for an uploaded image:
+// "img-<stem>-<first 8 hex of sha256(data)>.<ext>".
+//
+// Why content-addressed: ids used to be the filename alone, so two different
+// images with the same name (every pasted screenshot is "image.png", or two
+// "photo.jpg" from different folders) resolved to whichever was stored first.
+// Hashing the bytes keeps the old dedup (same image twice → one file) while
+// making name collisions between different images impossible.
+//
+// The stem is restricted to [A-Za-z0-9._-] because the id ends up inside
+// markdown links and imagePathRe, which both break on spaces and ')'.
+// Re-uploading an already-stored image (the editor pastes it back with its
+// blob name "img-foo-1a2b3c4d.png") yields the same id: the img- prefix and
+// a matching hash suffix are stripped before rebuilding.
+func imageAssetID(filename string, data []byte) string {
+	sum := sha256.Sum256(data)
+	hash := hex.EncodeToString(sum[:4])
+
+	base := filepath.Base(strings.ReplaceAll(filename, "\\", "/"))
+	ext := strings.ToLower(filepath.Ext(base))
+	if !imageExtRe.MatchString(ext) {
+		ext = ".png"
+	}
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	stem = unsafeImageNameRe.ReplaceAllString(stem, "-")
+	stem = strings.Trim(strings.ReplaceAll(stem, "..", "."), ".-")
+	stem = strings.TrimPrefix(stem, "img-")
+	stem = strings.TrimSuffix(stem, "-"+hash)
+	if stem == "" {
+		stem = "image"
+	}
+	return "img-" + stem + "-" + hash + ext
 }
 
 // === Debug ===
