@@ -642,6 +642,130 @@ html, body {
     white-space: pre-wrap;
 }
 
+/* Image gallery blocks (a ```gallery code block shown as a carousel; see gallery-block.js) */
+#editor .ProseMirror .gallery-block {
+    margin: 1em 0;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+}
+#editor .ProseMirror .gallery-block.is-editing { border-color: var(--primary); }
+#editor .ProseMirror .gallery-block pre {
+    margin: 0;
+    border-radius: 0;
+    border-bottom: 1px solid var(--border);
+}
+/* Collapsed rather than display:none so the caret can still arrow into the image list */
+#editor .ProseMirror .gallery-block:not(.is-editing) pre {
+    height: 0;
+    padding: 0;
+    border: 0;
+    overflow: hidden;
+    opacity: 0;
+}
+#editor .ProseMirror .gallery-ui {
+    position: relative;
+    user-select: none;
+}
+#editor .ProseMirror .gallery-viewport {
+    display: block;
+    overflow-x: auto;
+    scroll-snap-type: x mandatory;
+    scrollbar-width: none;
+    overscroll-behavior-x: contain;
+    cursor: grab;
+}
+#editor .ProseMirror .gallery-viewport::-webkit-scrollbar { display: none; }
+#editor .ProseMirror .gallery-viewport.is-dragging { cursor: grabbing; scroll-snap-type: none; }
+#editor .ProseMirror .gallery-viewport:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+#editor .ProseMirror .gallery-track { display: flex; }
+#editor .ProseMirror .gallery-slide {
+    flex: 0 0 100%;
+    scroll-snap-align: center;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 420px;
+    background: var(--sidebar-bg);
+}
+#editor .ProseMirror .gallery-slide img {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+    border-radius: 0;
+    pointer-events: none;
+}
+#editor .ProseMirror .gallery-nav {
+    position: absolute;
+    top: 210px;
+    transform: translateY(-50%);
+    width: 36px;
+    height: 36px;
+    border: 0;
+    border-radius: 50%;
+    background: rgba(0, 0, 0, 0.45);
+    color: #fff;
+    font-size: 24px;
+    line-height: 1;
+    cursor: pointer;
+}
+#editor .ProseMirror .gallery-nav:hover:not(:disabled) { background: rgba(0, 0, 0, 0.65); }
+#editor .ProseMirror .gallery-nav:disabled { opacity: 0.25; cursor: default; }
+#editor .ProseMirror .gallery-prev { left: 10px; }
+#editor .ProseMirror .gallery-next { right: 10px; }
+#editor .ProseMirror .gallery-footer {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 6px 12px;
+    border-top: 1px solid var(--border);
+    font-size: 0.85em;
+    color: var(--text-secondary);
+}
+#editor .ProseMirror .gallery-counter { min-width: 3.5em; font-variant-numeric: tabular-nums; }
+#editor .ProseMirror .gallery-dots {
+    flex: 1;
+    display: flex;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+#editor .ProseMirror .gallery-dot {
+    width: 8px;
+    height: 8px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: var(--border);
+    cursor: pointer;
+}
+#editor .ProseMirror .gallery-dot.is-active { background: var(--primary); }
+#editor .ProseMirror .gallery-edit {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: none;
+    color: inherit;
+    padding: 2px 10px;
+    cursor: pointer;
+}
+#editor .ProseMirror .gallery-edit:hover { border-color: var(--primary); color: var(--primary); }
+#editor .ProseMirror .gallery-empty {
+    display: none;
+    padding: 32px 16px;
+    text-align: center;
+    color: var(--text-muted);
+    font-size: 0.9em;
+    cursor: pointer;
+}
+#editor .ProseMirror .gallery-block.is-empty .gallery-empty { display: block; }
+#editor .ProseMirror .gallery-block.is-empty .gallery-viewport,
+#editor .ProseMirror .gallery-block.is-empty .gallery-nav,
+#editor .ProseMirror .gallery-block.is-single .gallery-nav { display: none; }
+/* Hidden but still taking space, so the Edit button stays at the right */
+#editor .ProseMirror .gallery-block.is-single .gallery-dots,
+#editor .ProseMirror .gallery-block.is-empty .gallery-dots,
+#editor .ProseMirror .gallery-block.is-empty .gallery-counter { visibility: hidden; }
+
 /* Blockquote */
 #editor .ProseMirror blockquote, .history-preview-body .ProseMirror blockquote {
     border-left: 3px solid var(--primary);

@@ -45,3 +45,19 @@ func TestPortableContent(t *testing.T) {
 		}
 	}
 }
+
+// TestGalleryBlockLinksRoundTrip locks in that image links inside a
+// ```gallery fence (frontend/dist/js/gallery-block.js) are rewritten like any
+// other image link. The gallery block relies on this rewriting NOT being
+// fence-aware: making it skip code fences would break galleries on Drive.
+func TestGalleryBlockLinksRoundTrip(t *testing.T) {
+	local := "```gallery\n![Castle](/images/ws-1/img-castle-1a2b3c4d.png)\n![Forest](/images/ws-1/img-forest-5e6f7a8b.png)\n```"
+	portable := PortableContent(local, 1)
+	want := "```gallery\n![Castle](../assets/img-castle-1a2b3c4d.png)\n![Forest](../assets/img-forest-5e6f7a8b.png)\n```"
+	if portable != want {
+		t.Fatalf("PortableContent:\ngot  %q\nwant %q", portable, want)
+	}
+	if back := LocalizeContent(portable, "ws-1"); back != local {
+		t.Fatalf("LocalizeContent:\ngot  %q\nwant %q", back, local)
+	}
+}

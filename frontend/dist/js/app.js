@@ -1049,8 +1049,9 @@
                     if (!files.length) return false;
                     event.preventDefault();
                     // Insert where the files were dropped, not wherever the cursor was.
+                    // Dropped onto a gallery, the images join that carousel instead.
                     var hit = view.posAtCoords({ left: event.clientX, top: event.clientY });
-                    handleImageFiles(files, hit ? hit.pos : null);
+                    handleImageFiles(files, hit ? hit.pos : null, HexGallery.targetOf(event.target));
                     return true;
                 },
                 handlePaste: function (view, event) {
@@ -1064,7 +1065,8 @@
                     }
                     if (!files.length) return false;
                     event.preventDefault();
-                    handleImageFiles(files, null);
+                    // Pasted while editing a gallery's image list, the images join that gallery.
+                    handleImageFiles(files, null, HexGallery.selectionTarget(editor));
                     return true;
                 },
             },
@@ -1072,6 +1074,9 @@
 
         // Render ```mermaid code blocks as diagrams (see mermaid-block.js)
         HexMermaid.attach(editor);
+        // Render ```gallery code blocks as image carousels (see gallery-block.js).
+        // After HexMermaid: the gallery view wraps the codeBlock view registered there.
+        HexGallery.attach(editor);
 
         // Build the toolbar for TipTap (it doesn't include one by default)
         buildEditorToolbar();
@@ -1174,21 +1179,40 @@
     //
     // pos: document position to insert at (drop point), or null for the cursor.
     // A NodeSelection (e.g. a selected image) is inserted after, not replaced.
-    async function handleImageFiles(files, pos) {
+    // Uploads image files and returns [{src, alt}] for the ones that succeeded.
+    async function uploadImages(files) {
         files = imageFilesOf(files);
-        var nodes = [];
+        var images = [];
         // Sequential on purpose: identical files map to the same asset id on the
         // backend, and parallel UploadImage calls could race on creating it.
         for (var i = 0; i < files.length; i++) {
             var url = await uploadImageBlob(files[i]);
-            if (url) nodes.push({ type: 'image', attrs: { src: url, alt: files[i].name || 'image' } });
+            if (url) images.push({ src: url, alt: files[i].name || 'image' });
         }
-        if (!nodes.length || !editor) return;
+        return images;
+    }
 
+    // pos: document position to insert at (drop point), or null for the cursor.
+    // intoGallery: a HexGallery target (from targetOf/selectionTarget) to append to instead.
+    async function handleImageFiles(files, pos, intoGallery) {
+        var images = await uploadImages(files);
+        if (!images.length || !editor) return;
+        if (intoGallery && HexGallery.append(editor, intoGallery, images)) return;
+
+        var nodes = images.map(function (img) { return { type: 'image', attrs: img }; });
         var docSize = editor.state.doc.content.size;
         var at = (typeof pos === 'number') ? pos : editor.state.selection.to;
         at = Math.max(0, Math.min(at, docSize));
         editor.chain().focus().insertContentAt(at, nodes).run();
+    }
+
+    function pickImageFiles(onPicked) {
+        var input = document.createElement('input');
+        input.type = 'file';
+        input.accept = 'image/*';
+        input.multiple = true;
+        input.onchange = function () { if (input.files.length) onPicked(input.files); };
+        input.click();
     }
 
     async function uploadImageBlob(blob) {
@@ -1249,13 +1273,19 @@
                 { label: '⊞', name: 'Table', keys: '', cmd: function () { editor.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run(); } },
                 {
                     label: '🖼', name: 'Image', keys: '', hint: 'or paste / drop an image', cmd: function () {
-                        var input = document.createElement('input');
-                        input.type = 'file';
-                        input.accept = 'image/*';
-                        input.multiple = true;
-                        input.onchange = function () { handleImageFiles(input.files, null); };
-                        input.click();
+                        var target = HexGallery.selectionTarget(editor);
+                        pickImageFiles(function (files) { handleImageFiles(files, null, target); });
                     }
+                },
+                {
+                    label: '🎞', name: 'Image gallery', keys: '', hint: 'a swipeable carousel; drop more images onto it', cmd: function () {
+                        var at = editor.state.selection.to;
+                        pickImageFiles(async function (files) {
+                            var images = await uploadImages(files);
+                            if (images.length) HexGallery.insert(editor, images, Math.min(at, editor.state.doc.content.size));
+                        });
+                    },
+                    active: function () { return HexGallery.isActive(editor); }
                 },
             ],
             [
