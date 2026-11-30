@@ -2512,6 +2512,11 @@
         editor.commands.setContent(markdown || '', { emitUpdate: false });
         var st = editor.state;
         editor.view.updateState(st.constructor.create({ schema: st.schema, doc: st.doc, plugins: st.plugins }));
+        // A new state puts the cursor at the start of the page. When the page starts
+        // with a gallery that is inside its image list, which opens the list. Select
+        // the gallery instead, the same state its Done button leaves.
+        var gallery = HexGallery.selectionTarget(editor);
+        if (gallery) editor.commands.setNodeSelection(gallery());
         refreshToolbar(); // updateState fires no transaction, so the toolbar would not notice
     }
 
