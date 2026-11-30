@@ -16,9 +16,10 @@
 // mermaid-block.js; see that file for why this is a raw ProseMirror node view.
 //
 // The image list is shown (and editable as text) only while the cursor is in
-// the block; otherwise the block displays as a carousel.
+// the block; the Edit/Done button toggles that. Clicking a slide opens a
+// full-window viewer with zoom and pan (openViewer below).
 //
-// TODO(v2): click an image to open a full-size lightbox; captions under slides.
+// TODO(v2): captions under slides.
 (function () {
     'use strict';
 
@@ -72,7 +73,7 @@
         viewport.tabIndex = 0;
         viewport.setAttribute('role', 'region');
         viewport.setAttribute('aria-roledescription', 'carousel');
-        viewport.setAttribute('aria-label', 'Image gallery');
+        viewport.setAttribute('aria-label', 'Image gallery. Click an image to enlarge it.');
 
         var track = document.createElement('div');
         track.className = 'gallery-track';
@@ -87,7 +88,7 @@
         dots.className = 'gallery-dots';
         var counter = document.createElement('span');
         counter.className = 'gallery-counter';
-        var edit = button('gallery-edit', 'Edit image list', 'Edit');
+        var edit = button('gallery-edit', 'Show the image list to edit it', 'Edit');
         footer.appendChild(counter);
         footer.appendChild(dots);
         footer.appendChild(edit);
@@ -96,9 +97,14 @@
         empty.className = 'gallery-empty';
         empty.textContent = 'Empty gallery \u2014 drop images here';
 
-        ui.appendChild(viewport);
-        ui.appendChild(prev);
-        ui.appendChild(next);
+        // The stage wraps the slides and arrows so the arrows centre on the image at any height.
+        var stage = document.createElement('div');
+        stage.className = 'gallery-stage';
+        stage.appendChild(viewport);
+        stage.appendChild(prev);
+        stage.appendChild(next);
+
+        ui.appendChild(stage);
         ui.appendChild(empty);
         ui.appendChild(footer);
         dom.appendChild(pre);
@@ -176,6 +182,7 @@
 
         // Mouse drag-to-swipe (touch already scrolls natively).
         var drag = null;
+        var suppressClick = false; // a mouse drag ends with a click we must ignore
         viewport.addEventListener('pointerdown', function (e) {
             if (e.pointerType !== 'mouse' || e.button !== 0 || images.length < 2) return;
             drag = { x: e.clientX, left: viewport.scrollLeft, moved: false };
@@ -195,6 +202,7 @@
             var target = index;
             if (dx < -threshold) target = index + 1;
             else if (dx > threshold) target = index - 1;
+            suppressClick = drag.moved;
             drag = null;
             viewport.classList.remove('is-dragging');
             setIndex(target, true);
@@ -202,8 +210,20 @@
         viewport.addEventListener('pointerup', endDrag);
         viewport.addEventListener('pointercancel', endDrag);
 
+        // Click (or tap) a slide to open it full-window with zoom.
+        viewport.addEventListener('click', function (e) {
+            if (suppressClick) { suppressClick = false; return; }
+            // Only the current slide is ever in view, so open that one. (Don't look at
+            // e.target: the mouse-drag pointer capture retargets the click to the viewport.)
+            if (!images.length) return;
+            openViewer(images, index, function (i) { setIndex(i, false); });
+        });
+
         viewport.addEventListener('keydown', function (e) {
-            if (e.key === 'ArrowLeft') { setIndex(index - 1, true); e.preventDefault(); }
+            if (e.key === 'Enter' && images.length) {
+                e.preventDefault();
+                openViewer(images, index, function (i) { setIndex(i, false); });
+            } else if (e.key === 'ArrowLeft') { setIndex(index - 1, true); e.preventDefault(); }
             else if (e.key === 'ArrowRight') { setIndex(index + 1, true); e.preventDefault(); }
             else if (e.key === 'Home') { setIndex(0, true); e.preventDefault(); }
             else if (e.key === 'End') { setIndex(images.length - 1, true); e.preventDefault(); }
@@ -217,7 +237,19 @@
             if (typeof pos !== 'number') return;
             editor.chain().focus().setTextSelection(pos + node.nodeSize - 1).run();
         }
-        edit.addEventListener('click', enterEditing);
+        // Selecting the whole block moves the cursor out of the list (so it hides)
+        // while keeping the gallery selected; Delete then removes the gallery.
+        function leaveEditing() {
+            var pos = getPos();
+            if (typeof pos !== 'number') return;
+            editor.chain().focus().setNodeSelection(pos).run();
+        }
+        // Edit shows the image list, Done hides it. (It used to only show it, so with
+        // the list already open - as right after inserting - it seemed to do nothing.)
+        edit.addEventListener('click', function () {
+            if (dom.classList.contains('is-editing')) leaveEditing();
+            else enterEditing();
+        });
         empty.addEventListener('mousedown', function (e) { e.preventDefault(); enterEditing(); });
 
         // The image list is visible only while the selection is inside this block.
@@ -227,7 +259,11 @@
             if (typeof pos !== 'number') return;
             var sel = editor.state.selection;
             var inside = sel.from > pos && sel.to < pos + node.nodeSize;
+            if (inside === dom.classList.contains('is-editing')) return;
             dom.classList.toggle('is-editing', inside);
+            edit.textContent = inside ? 'Done' : 'Edit';
+            edit.setAttribute('aria-label', inside ? 'Hide the image list' : 'Show the image list to edit it');
+            edit.title = edit.getAttribute('aria-label');
         }
 
         // Re-snap when the editor width changes so a slide never sits half in view.
@@ -269,6 +305,183 @@
         view.dom.__hexGallery = view;
         liveViews.push(view);
         return view;
+    }
+
+    // Full-window image viewer: wheel, Ctrl+wheel (trackpad pinch) or two-finger
+    // pinch zooms around the pointer, drag pans, double-click toggles zoom, arrows
+    // and swipes change image. onClose(index) receives the image it ended on.
+    var MIN_ZOOM = 1, MAX_ZOOM = 8;
+
+    function openViewer(images, start, onClose) {
+        var returnFocus = document.activeElement;
+        var i = start, scale = 1, tx = 0, ty = 0;
+
+        var overlay = document.createElement('div');
+        overlay.className = 'gallery-viewer';
+        overlay.setAttribute('role', 'dialog');
+        overlay.setAttribute('aria-modal', 'true');
+        overlay.setAttribute('aria-label', 'Image viewer');
+        overlay.tabIndex = -1;
+
+        var stage = document.createElement('div');
+        stage.className = 'gallery-viewer-stage';
+        var img = document.createElement('img');
+        img.draggable = false;
+        stage.appendChild(img);
+
+        var bar = document.createElement('div');
+        bar.className = 'gallery-viewer-bar';
+        var counter = document.createElement('span');
+        counter.className = 'gallery-viewer-counter';
+        var zoomOut = button('gallery-viewer-btn', 'Zoom out (-)', '\u2212');
+        var zoomLabel = button('gallery-viewer-btn gallery-viewer-zoom', 'Fit to window (0)', '100%');
+        var zoomIn = button('gallery-viewer-btn', 'Zoom in (+)', '+');
+        var close = button('gallery-viewer-btn gallery-viewer-close', 'Close (Esc)', '\u00D7');
+        [counter, zoomOut, zoomLabel, zoomIn, close].forEach(function (el) { bar.appendChild(el); });
+
+        var prev = button('gallery-viewer-nav gallery-viewer-prev', 'Previous image', '\u2039');
+        var next = button('gallery-viewer-nav gallery-viewer-next', 'Next image', '\u203A');
+
+        overlay.appendChild(stage);
+        overlay.appendChild(prev);
+        overlay.appendChild(next);
+        overlay.appendChild(bar);
+        document.body.appendChild(overlay);
+
+        function apply() {
+            img.style.transform = 'translate(' + tx + 'px, ' + ty + 'px) scale(' + scale + ')';
+            zoomLabel.textContent = Math.round(scale * 100) + '%';
+            overlay.classList.toggle('is-zoomed', scale > 1);
+        }
+
+        // Zoom to s, keeping screen point (px, py) over the same spot of the image.
+        // The image scales around its centre (c), offset by (tx, ty).
+        function zoomTo(s, px, py) {
+            s = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, s));
+            if (s === MIN_ZOOM) { scale = s; tx = 0; ty = 0; apply(); return; }
+            var r = stage.getBoundingClientRect();
+            var cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+            if (typeof px !== 'number') { px = cx; py = cy; }
+            tx = px - cx - (s / scale) * (px - cx - tx);
+            ty = py - cy - (s / scale) * (py - cy - ty);
+            scale = s;
+            apply();
+        }
+
+        function show(n) {
+            i = Math.max(0, Math.min(images.length - 1, n));
+            img.src = images[i].src;
+            img.alt = images[i].alt;
+            counter.textContent = images.length > 1 ? (i + 1) + ' / ' + images.length : '';
+            prev.disabled = i <= 0;
+            next.disabled = i >= images.length - 1;
+            prev.hidden = next.hidden = images.length < 2;
+            zoomTo(1);
+        }
+
+        function closeViewer() {
+            document.removeEventListener('keydown', onKey, true);
+            overlay.remove();
+            if (returnFocus && returnFocus.focus) returnFocus.focus({ preventScroll: true });
+            if (onClose) onClose(i);
+        }
+
+        function onKey(e) {
+            var handled = true;
+            if (e.key === 'Escape') closeViewer();
+            else if (e.key === 'ArrowLeft') show(i - 1);
+            else if (e.key === 'ArrowRight') show(i + 1);
+            else if (e.key === '+' || e.key === '=') zoomTo(scale * 1.25);
+            else if (e.key === '-' || e.key === '_') zoomTo(scale / 1.25);
+            else if (e.key === '0') zoomTo(1);
+            else if (e.key === 'Tab') { // keep focus inside the dialog
+                var f = Array.prototype.filter.call(overlay.querySelectorAll('button'), function (b) { return !b.disabled && !b.hidden; });
+                var k = f.indexOf(document.activeElement);
+                f[(k + (e.shiftKey ? f.length - 1 : 1)) % f.length].focus();
+            }
+            else handled = false;
+            // Captured and stopped so the app's own shortcuts (Escape, Ctrl+=...) don't also fire.
+            if (handled) { e.preventDefault(); e.stopPropagation(); }
+        }
+        document.addEventListener('keydown', onKey, true);
+
+        overlay.addEventListener('wheel', function (e) {
+            e.preventDefault();
+            zoomTo(scale * Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.002)), e.clientX, e.clientY);
+        }, { passive: false });
+
+        // Pointers: one pointer pans (when zoomed) or swipes (when not), two pinch.
+        var pointers = {};
+        var gesture = null;
+        var moved = false;
+        function pointerList() { return Object.keys(pointers).map(function (k) { return pointers[k]; }); }
+        function startGesture() {
+            var p = pointerList();
+            if (p.length === 1) gesture = { x: p[0].x, y: p[0].y, tx: tx, ty: ty };
+            else if (p.length === 2) gesture = { dist: Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y) || 1, scale: scale };
+            else gesture = null;
+        }
+        stage.addEventListener('pointerdown', function (e) {
+            if (e.pointerType === 'mouse' && e.button !== 0) return;
+            stage.setPointerCapture(e.pointerId);
+            pointers[e.pointerId] = { x: e.clientX, y: e.clientY };
+            moved = false;
+            startGesture();
+        });
+        stage.addEventListener('pointermove', function (e) {
+            if (!pointers[e.pointerId] || !gesture) return;
+            pointers[e.pointerId] = { x: e.clientX, y: e.clientY };
+            var p = pointerList();
+            if (p.length === 2) {
+                moved = true;
+                var d = Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y);
+                zoomTo(gesture.scale * d / gesture.dist, (p[0].x + p[1].x) / 2, (p[0].y + p[1].y) / 2);
+                return;
+            }
+            var dx = p[0].x - gesture.x, dy = p[0].y - gesture.y;
+            if (Math.abs(dx) + Math.abs(dy) > 3) moved = true;
+            if (scale > 1) {
+                tx = gesture.tx + dx;
+                ty = gesture.ty + dy;
+                apply();
+            }
+        });
+        function endPointer(e) {
+            if (!pointers[e.pointerId]) return;
+            var last = pointers[e.pointerId];
+            var g = gesture;
+            delete pointers[e.pointerId];
+            // Not zoomed: a horizontal swipe changes image.
+            if (g && scale === 1 && pointerList().length === 0 && typeof g.x === 'number') {
+                var dx = last.x - g.x;
+                if (dx < -60) show(i + 1);
+                else if (dx > 60) show(i - 1);
+            }
+            startGesture();
+        }
+        stage.addEventListener('pointerup', endPointer);
+        stage.addEventListener('pointercancel', endPointer);
+
+        stage.addEventListener('dblclick', function (e) {
+            if (scale > 1) zoomTo(1);
+            else zoomTo(2.5, e.clientX, e.clientY);
+        });
+        // A click on the dark backdrop (not the image, not after a drag) closes.
+        stage.addEventListener('click', function (e) {
+            if (moved) { moved = false; return; }
+            if (e.target === stage && scale === 1) closeViewer();
+        });
+
+        prev.addEventListener('click', function () { show(i - 1); });
+        next.addEventListener('click', function () { show(i + 1); });
+        zoomIn.addEventListener('click', function () { zoomTo(scale * 1.25); });
+        zoomOut.addEventListener('click', function () { zoomTo(scale / 1.25); });
+        zoomLabel.addEventListener('click', function () { zoomTo(1); });
+        close.addEventListener('click', closeViewer);
+
+        show(start);
+        overlay.focus();
+        return { close: closeViewer };
     }
 
     // The collapsed image list is skipped by the browser's own vertical caret
@@ -339,7 +552,8 @@
         var existing = node.textContent;
         if (existing.length && !/\n$/.test(existing)) text = '\n' + text;
         // A text node, not a string: TipTap parses strings as HTML, which collapses the newlines.
-        editor.chain().insertContentAt(pos + node.nodeSize - 1, { type: 'text', text: text }).run();
+        // updateSelection: false keeps the cursor where it was, so a drop doesn't open the list.
+        editor.chain().insertContentAt(pos + node.nodeSize - 1, { type: 'text', text: text }, { updateSelection: false }).run();
         return true;
     }
 
@@ -350,6 +564,12 @@
         if (text) block.content = [{ type: 'text', text: text }];
         var at = typeof pos === 'number' ? pos : editor.state.selection.to;
         editor.chain().focus().insertContentAt(at, block).run();
+        // insertContentAt leaves the cursor inside the new block, which would open
+        // its image list. Select the block instead so it starts as a carousel.
+        var $from = editor.state.selection.$from;
+        if ($from.depth > 0 && $from.parent.type.name === 'codeBlock' && $from.parent.attrs.language === LANGUAGE) {
+            editor.commands.setNodeSelection($from.before());
+        }
     }
 
     function isActive(editor) {
@@ -364,5 +584,6 @@
         selectionTarget: selectionTarget,
         isActive: isActive,
         parse: parse,
+        openViewer: openViewer,
     };
 })();
