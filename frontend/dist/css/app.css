@@ -556,7 +556,8 @@ html, body {
 
 #editor .ProseMirror, .history-preview-body .ProseMirror {
     font-family: var(--font);
-    font-size: 15px;
+    /* --editor-zoom is set by Ctrl+scroll / Ctrl+= / Ctrl+- (see app.js applyTextZoom) */
+    font-size: calc(15px * var(--editor-zoom, 1));
     line-height: 1.7;
     color: var(--text);
     outline: none;
@@ -649,7 +650,8 @@ html, body {
     border-radius: var(--radius);
     overflow: hidden;
 }
-#editor .ProseMirror .gallery-block.is-editing { border-color: var(--primary); }
+#editor .ProseMirror .gallery-block.is-editing,
+#editor .ProseMirror .gallery-block.ProseMirror-selectednode { border-color: var(--primary); }
 #editor .ProseMirror .gallery-block pre {
     margin: 0;
     border-radius: 0;
@@ -663,17 +665,15 @@ html, body {
     overflow: hidden;
     opacity: 0;
 }
-#editor .ProseMirror .gallery-ui {
-    position: relative;
-    user-select: none;
-}
+#editor .ProseMirror .gallery-ui { user-select: none; }
+#editor .ProseMirror .gallery-stage { position: relative; }
 #editor .ProseMirror .gallery-viewport {
     display: block;
     overflow-x: auto;
     scroll-snap-type: x mandatory;
     scrollbar-width: none;
     overscroll-behavior-x: contain;
-    cursor: grab;
+    cursor: zoom-in;
 }
 #editor .ProseMirror .gallery-viewport::-webkit-scrollbar { display: none; }
 #editor .ProseMirror .gallery-viewport.is-dragging { cursor: grabbing; scroll-snap-type: none; }
@@ -685,22 +685,23 @@ html, body {
     display: flex;
     align-items: center;
     justify-content: center;
-    height: 420px;
+    height: clamp(320px, 72vh, 900px);
     background: var(--sidebar-bg);
 }
+/* Fill the slide (scaling small images up too); object-fit keeps the aspect ratio */
 #editor .ProseMirror .gallery-slide img {
-    max-width: 100%;
-    max-height: 100%;
+    width: 100%;
+    height: 100%;
     object-fit: contain;
     border-radius: 0;
     pointer-events: none;
 }
 #editor .ProseMirror .gallery-nav {
     position: absolute;
-    top: 210px;
+    top: 50%;
     transform: translateY(-50%);
-    width: 36px;
-    height: 36px;
+    width: 40px;
+    height: 40px;
     border: 0;
     border-radius: 50%;
     background: rgba(0, 0, 0, 0.45);
@@ -765,6 +766,102 @@ html, body {
 #editor .ProseMirror .gallery-block.is-single .gallery-dots,
 #editor .ProseMirror .gallery-block.is-empty .gallery-dots,
 #editor .ProseMirror .gallery-block.is-empty .gallery-counter { visibility: hidden; }
+
+/* Full-window image viewer opened from a gallery slide (gallery-block.js openViewer) */
+.gallery-viewer {
+    position: fixed;
+    inset: 0;
+    z-index: 2000;
+    background: rgba(10, 10, 16, 0.97);
+    outline: none;
+    user-select: none;
+}
+.gallery-viewer-stage {
+    position: absolute;
+    inset: 0 0 52px 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    touch-action: none;
+    cursor: zoom-in;
+}
+.gallery-viewer.is-zoomed .gallery-viewer-stage { cursor: grab; }
+.gallery-viewer.is-zoomed .gallery-viewer-stage:active { cursor: grabbing; }
+.gallery-viewer-stage img {
+    /* Fit the window (scaling small images up); zoom is a transform on top of this */
+    width: calc(100% - 32px);
+    height: calc(100% - 32px);
+    object-fit: contain;
+    transform-origin: center center;
+    will-change: transform;
+}
+.gallery-viewer-bar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 52px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    color: #e5e7eb;
+    font-family: var(--font);
+    font-size: 14px;
+}
+.gallery-viewer-counter { min-width: 4em; text-align: right; margin-right: 8px; font-variant-numeric: tabular-nums; }
+.gallery-viewer-btn {
+    min-width: 36px;
+    height: 32px;
+    padding: 0 10px;
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    border-radius: var(--radius);
+    background: rgba(255, 255, 255, 0.08);
+    color: inherit;
+    font-size: 16px;
+    cursor: pointer;
+}
+.gallery-viewer-btn:hover { background: rgba(255, 255, 255, 0.18); }
+.gallery-viewer-zoom { min-width: 64px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.gallery-viewer-close { margin-left: 8px; font-size: 20px; }
+.gallery-viewer-nav {
+    position: absolute;
+    top: calc(50% - 26px);
+    transform: translateY(-50%);
+    width: 48px;
+    height: 48px;
+    border: 0;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.12);
+    color: #fff;
+    font-size: 30px;
+    line-height: 1;
+    cursor: pointer;
+}
+.gallery-viewer-nav:hover:not(:disabled) { background: rgba(255, 255, 255, 0.25); }
+.gallery-viewer-nav:disabled { opacity: 0.2; cursor: default; }
+.gallery-viewer-prev { left: 16px; }
+.gallery-viewer-next { right: 16px; }
+.gallery-viewer button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+
+/* Text-size indicator shown briefly on Ctrl+scroll */
+.text-zoom-indicator {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    z-index: 1500;
+    padding: 6px 12px;
+    border-radius: var(--radius);
+    background: var(--text);
+    color: var(--bg);
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+    opacity: 0;
+    transition: opacity 0.2s;
+    pointer-events: none;
+}
+.text-zoom-indicator.is-visible { opacity: 0.9; }
 
 /* Blockquote */
 #editor .ProseMirror blockquote, .history-preview-body .ProseMirror blockquote {

@@ -340,6 +340,12 @@
             draftHintDismissed = (await window.go.main.App.GetUIState('draft-hint-dismissed')) === '1';
         } catch (e) { draftHintDismissed = false; }
 
+        try {
+            var savedZoom = parseFloat(await window.go.main.App.GetUIState(TEXT_ZOOM_KEY));
+            if (savedZoom) applyTextZoom(savedZoom, false);
+        } catch (e) { /* default size */ }
+        bindTextZoom();
+
         updateEditorDarkMode();
         await routeToCorrectView();
     }
@@ -1471,6 +1477,65 @@
         });
     }
 
+    // === Text size (Ctrl+scroll, Ctrl+= / Ctrl+- / Ctrl+0) ===
+    //
+    // Scales the page text only, like Notepad, not the whole window: WebView2's
+    // own zoom (off in Wails by default) would also scale the sidebar and toolbar.
+    // Remembered per user via UI state.
+
+    var TEXT_ZOOM_KEY = 'editor-text-zoom';
+    var TEXT_ZOOM_MIN = 0.5, TEXT_ZOOM_MAX = 3, TEXT_ZOOM_STEP = 0.1;
+    var textZoom = 1;
+    var textZoomSaveTimer = null, textZoomHideTimer = null;
+
+    function applyTextZoom(z, announce) {
+        z = Math.round(Math.max(TEXT_ZOOM_MIN, Math.min(TEXT_ZOOM_MAX, z)) * 10) / 10;
+        textZoom = z;
+        document.documentElement.style.setProperty('--editor-zoom', String(z));
+        if (!announce) return;
+
+        var el = document.getElementById('text-zoom-indicator');
+        if (!el) {
+            el = document.createElement('div');
+            el.id = 'text-zoom-indicator';
+            el.className = 'text-zoom-indicator';
+            el.setAttribute('role', 'status');
+            document.body.appendChild(el);
+        }
+        el.textContent = 'Text size ' + Math.round(z * 100) + '%';
+        el.classList.add('is-visible');
+        clearTimeout(textZoomHideTimer);
+        textZoomHideTimer = setTimeout(function () { el.classList.remove('is-visible'); }, 1200);
+
+        clearTimeout(textZoomSaveTimer);
+        textZoomSaveTimer = setTimeout(function () {
+            window.go.main.App.SetUIState(TEXT_ZOOM_KEY, String(textZoom))
+                .catch(function (e) { console.error('SetUIState:', errorMessage(e)); });
+        }, 500);
+    }
+
+    function stepTextZoom(direction) {
+        applyTextZoom(direction === 0 ? 1 : textZoom + direction * TEXT_ZOOM_STEP, true);
+    }
+
+    function bindTextZoom() {
+        var container = document.getElementById('editor-container');
+        if (!container) return;
+        // Trackpads send many small deltas (and a pinch arrives as Ctrl+wheel),
+        // so steps come from accumulated distance: one mouse-wheel notch = one step.
+        var acc = 0;
+        container.addEventListener('wheel', function (e) {
+            if (!(e.ctrlKey || e.metaKey)) return;
+            e.preventDefault();
+            // A Windows mouse-wheel notch is deltaY 100 (or 3 lines): one 10% step, like Notepad.
+            acc += e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
+            while (Math.abs(acc) >= 100) {
+                stepTextZoom(acc < 0 ? 1 : -1);
+                acc -= acc < 0 ? -100 : 100;
+            }
+        }, { passive: false });
+    }
+
     function onGlobalKeydown(e) {
         if (sheetResolve) return; // the confirmation sheet handles its own keys
         var mod = e.ctrlKey || e.metaKey;
@@ -1482,6 +1547,12 @@
         }
         if (!mod || !inEditorView) return;
         var key = e.key.toLowerCase();
+
+        if (!e.altKey && (key === '=' || key === '+' || key === '-' || key === '_' || key === '0')) {
+            e.preventDefault();
+            stepTextZoom(key === '0' ? 0 : (key === '-' || key === '_') ? -1 : 1);
+            return;
+        }
 
         if (key === 'n' && !e.shiftKey && !e.altKey) {
             e.preventDefault(); // WebView2 would open a new window
