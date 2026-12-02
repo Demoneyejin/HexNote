@@ -67,6 +67,22 @@ func (d *Database) GetActiveWorkspace() (*models.Workspace, error) {
 	return w, err
 }
 
+func (d *Database) GetWorkspaceByDriveFolderID(folderID string) (*models.Workspace, error) {
+	if folderID == "" {
+		return nil, nil
+	}
+	row := d.db.QueryRow(
+		`SELECT id, name, drive_folder_id, drive_folder_url, last_synced_at, created_at, is_active
+		 FROM workspaces WHERE drive_folder_id = ? LIMIT 1`,
+		folderID,
+	)
+	w, err := scanWorkspaceRow(row)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	return w, err
+}
+
 func (d *Database) SwitchWorkspace(workspaceID string) (*models.Workspace, error) {
 	tx, err := d.db.Begin()
 	if err != nil {
@@ -99,6 +115,12 @@ func (d *Database) DeleteWorkspace(workspaceID string) error {
 		return err
 	}
 	defer tx.Rollback()
+
+	// Delete UE refs in this workspace
+	_, err = tx.Exec("DELETE FROM document_ue_refs WHERE workspace_id = ?", workspaceID)
+	if err != nil {
+		return err
+	}
 
 	// Delete all documents in this workspace
 	_, err = tx.Exec("DELETE FROM documents WHERE workspace_id = ?", workspaceID)

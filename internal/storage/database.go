@@ -23,7 +23,7 @@ func NewDatabase(appDataDir string) (*Database, error) {
 	}
 
 	dbPath := filepath.Join(appDataDir, "hexnote.db")
-	db, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(wal)&_pragma=foreign_keys(on)")
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(wal)&_pragma=foreign_keys(on)&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
@@ -107,6 +107,18 @@ func (d *Database) migrate() error {
 		created_at TEXT DEFAULT (datetime('now')),
 		UNIQUE(workspace_id, filename)
 	);
+
+	CREATE TABLE IF NOT EXISTS document_ue_refs (
+		document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+		workspace_id TEXT NOT NULL,
+		ref_type TEXT NOT NULL,
+		target_path TEXT NOT NULL,
+		target_guid TEXT DEFAULT '',
+		raw_uri TEXT NOT NULL
+	);
+
+	CREATE INDEX IF NOT EXISTS idx_ue_refs_ws_path ON document_ue_refs(workspace_id, target_path);
+	CREATE INDEX IF NOT EXISTS idx_ue_refs_ws_guid ON document_ue_refs(workspace_id, target_guid);
 	`
 
 	if _, err := d.db.Exec(schema); err != nil {
@@ -117,10 +129,21 @@ func (d *Database) migrate() error {
 	d.db.Exec("ALTER TABLE documents ADD COLUMN workspace_id TEXT DEFAULT NULL")
 	// Ignore error — column already exists is fine
 
-	// Migration: add status column for draft/published model (Phase 3.5 -> Phase 4 upgrade)
-	d.db.Exec("ALTER TABLE documents ADD COLUMN status TEXT DEFAULT 'draft'")
-	// Mark existing documents that are already on Drive as published
-	d.db.Exec("UPDATE documents SET status = 'published' WHERE drive_file_id IS NOT NULL AND drive_file_id != ''")
+	// Migration: add status column for draft/published model (Phase 3.5 -> Phase 4 upgrade).
+	// Only backfill existing synced rows when the column is first added; running the UPDATE
+	// unconditionally would wipe unpublished local/AI draft edits on every restart.
+	if _, err := d.db.Exec("ALTER TABLE documents ADD COLUMN status TEXT DEFAULT 'draft'"); err == nil {
+		d.db.Exec("UPDATE documents SET status = 'published' WHERE drive_file_id IS NOT NULL AND drive_file_id != ''")
+	}
+
+	// Backfill document_ue_refs once if upgrading an existing database that has ue:// links
+	var refCount int
+	if err := d.db.QueryRow("SELECT COUNT(*) FROM document_ue_refs").Scan(&refCount); err == nil && refCount == 0 {
+		var ueDocCount int
+		if err := d.db.QueryRow("SELECT COUNT(*) FROM documents WHERE is_folder = 0 AND instr(content, 'ue://') > 0").Scan(&ueDocCount); err == nil && ueDocCount > 0 {
+			_ = d.RebuildUERefsIndex()
+		}
+	}
 
 	return nil
 }

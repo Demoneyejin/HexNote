@@ -3,6 +3,7 @@ package storage
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 
 	"hexnote/internal/models"
@@ -51,6 +52,7 @@ func (d *Database) CreateDocument(title, parentID, workspaceID string, isFolder 
 	}
 
 	d.indexDocument(doc)
+	d.indexUERefs(doc)
 	return doc, nil
 }
 
@@ -81,6 +83,7 @@ func (d *Database) UpdateDocument(id, title, content string) (*models.Document, 
 	}
 
 	d.indexDocument(doc)
+	d.indexUERefs(doc)
 	return doc, nil
 }
 
@@ -108,6 +111,7 @@ func (d *Database) DeleteDocument(id string) error {
 	}
 
 	d.removeFromIndex(id)
+	d.removeUERefs(id)
 
 	_, err = d.db.Exec("DELETE FROM documents WHERE id = ?", id)
 	return err
@@ -332,6 +336,7 @@ func (d *Database) UpdateDocumentFromSync(id, title, content string) error {
 	doc, _ := d.GetDocument(id)
 	if doc != nil {
 		d.indexDocument(doc)
+		d.indexUERefs(doc)
 	}
 	return nil
 }
@@ -344,8 +349,136 @@ func (d *Database) SetDocumentStatus(docID, status string) error {
 // Sync helpers
 
 func (d *Database) SetDriveFileID(docID, driveFileID string) error {
-	_, err := d.db.Exec("UPDATE documents SET drive_file_id = ? WHERE id = ?", driveFileID, docID)
+	_, err := d.db.Exec("UPDATE documents SET drive_file_id = ? WHERE id = ?", nullIfEmpty(driveFileID), docID)
 	return err
+}
+
+// ClearDriveFileID detaches a document from its remote Drive file (e.g. when a file
+// was deleted on Drive while the user still has unpublished local draft edits).
+func (d *Database) ClearDriveFileID(docID string) error {
+	_, err := d.db.Exec("UPDATE documents SET drive_file_id = NULL, drive_modified_at = NULL WHERE id = ?", docID)
+	return err
+}
+
+// GetDocumentByDriveFileID finds a document in the given workspace by its Drive file ID.
+func (d *Database) GetDocumentByDriveFileID(workspaceID, driveFileID string) (*models.Document, error) {
+	if driveFileID == "" {
+		return nil, sql.ErrNoRows
+	}
+	if workspaceID != "" {
+		row := d.db.QueryRow(
+			`SELECT id, title, content, parent_id, workspace_id, drive_file_id, sort_order, is_folder, is_dirty, created_at, updated_at, drive_modified_at, status
+			 FROM documents WHERE workspace_id = ? AND drive_file_id = ? LIMIT 1`,
+			workspaceID, driveFileID,
+		)
+		return scanDocumentRow(row)
+	}
+	row := d.db.QueryRow(
+		`SELECT id, title, content, parent_id, workspace_id, drive_file_id, sort_order, is_folder, is_dirty, created_at, updated_at, drive_modified_at, status
+		 FROM documents WHERE drive_file_id = ? LIMIT 1`,
+		driveFileID,
+	)
+	return scanDocumentRow(row)
+}
+
+// ResolveDocument resolves a document within workspaceID by portable identifiers:
+// first by driveFileID if provided, then by slash-separated title path (e.g. "Combat/Melee.md" or "Combat/Melee").
+func (d *Database) ResolveDocument(workspaceID, driveFileID, relPath string) (*models.Document, error) {
+	if driveFileID != "" {
+		doc, err := d.GetDocumentByDriveFileID(workspaceID, driveFileID)
+		if err == nil && doc != nil {
+			return doc, nil
+		}
+	}
+
+	relPath = strings.TrimSpace(relPath)
+	relPath = strings.ReplaceAll(relPath, "\\", "/")
+	relPath = strings.Trim(relPath, "/")
+	if relPath == "" {
+		return nil, fmt.Errorf("document not found")
+	}
+
+	// Strip trailing .md (case-insensitive)
+	if strings.HasSuffix(strings.ToLower(relPath), ".md") {
+		relPath = relPath[:len(relPath)-3]
+	}
+
+	segments := strings.Split(relPath, "/")
+	tree, err := d.GetDocumentTree(workspaceID)
+	if err != nil {
+		return nil, err
+	}
+
+	cur := tree
+	var matched *models.TreeNode
+	for i, seg := range segments {
+		seg = strings.TrimSpace(seg)
+		var found *models.TreeNode
+		// Prefer exact match first, then case-insensitive match
+		for _, node := range cur {
+			if node.Document.Title == seg {
+				found = node
+				break
+			}
+		}
+		if found == nil {
+			for _, node := range cur {
+				if strings.EqualFold(node.Document.Title, seg) {
+					found = node
+					break
+				}
+			}
+		}
+		if found == nil {
+			return nil, fmt.Errorf("document not found for path %q", relPath)
+		}
+		if i == len(segments)-1 {
+			matched = found
+		} else {
+			cur = found.Children
+		}
+	}
+	if matched == nil {
+		return nil, fmt.Errorf("document not found for path %q", relPath)
+	}
+	return d.GetDocument(matched.Document.ID)
+}
+
+// HasDraftDescendant returns true if any descendant of docID has status != "published".
+func (d *Database) HasDraftDescendant(docID string) (bool, error) {
+	rows, err := d.db.Query("SELECT id, status FROM documents WHERE parent_id = ?", docID)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+
+	type childInfo struct {
+		id     string
+		status string
+	}
+	var children []childInfo
+	for rows.Next() {
+		var c childInfo
+		var status sql.NullString
+		if err := rows.Scan(&c.id, &status); err != nil {
+			return false, err
+		}
+		c.status = status.String
+		children = append(children, c)
+	}
+	for _, c := range children {
+		if c.status != "published" {
+			return true, nil
+		}
+		hasDraft, err := d.HasDraftDescendant(c.id)
+		if err != nil {
+			return false, err
+		}
+		if hasDraft {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (d *Database) SetDriveModifiedAt(docID string, t time.Time) error {
@@ -381,10 +514,13 @@ func (d *Database) GetDirtyDocuments(workspaceID string) ([]models.Document, err
 }
 
 func formatTime(t time.Time) string {
-	return t.Format(time.RFC3339)
+	return t.UTC().Format(time.RFC3339Nano)
 }
 
 func parseTime(s string) time.Time {
-	t, _ := time.Parse(time.RFC3339, s)
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		t, _ = time.Parse(time.RFC3339, s)
+	}
 	return t
 }

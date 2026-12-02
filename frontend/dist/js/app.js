@@ -1,5 +1,5 @@
 // HexNote - Main Application Logic
-// Uses window.go.main.App.* for Wails backend bindings
+// Uses window.HexAPI (Wails WebView2 + HTTP/WS daemon) and window.HexUE / window.HexUELinks
 
 (function () {
     'use strict';
@@ -16,6 +16,13 @@
     var selectedRevisionId = null;
     var lastKnownContent = '';  // tracks the last content loaded/saved to DB — prevents auto-save from re-dirtying unchanged docs
     var lastKnownTitle = '';    // same, for the title — a title-only edit must still count as a change
+    var isApplyingExternalUpdate = false;
+    var pendingExternalUpdate = null;
+    var pendingConflict = null;
+    var pendingUEJoinFolder = null;
+    var startupRoutingHandled = false;
+    var remoteCheckTimer = null;
+    var currentThemeSetting = 'system';
 
     // === View Management ===
     var ALL_VIEWS = ['view-credentials', 'view-signin', 'view-path-choice', 'view-workspaces', 'view-onboarding', 'view-join', 'view-editor'];
@@ -29,11 +36,13 @@
                 el.classList.remove('view-enter');
             } else {
                 el.classList.remove('hidden');
-                // Trigger enter animation on next frame
                 el.classList.remove('view-enter');
                 requestAnimationFrame(function () { el.classList.add('view-enter'); });
             }
         });
+        if (viewId !== 'view-editor') {
+            stopRemoteUpdatePolling();
+        }
     }
 
     // === Toast Notification System ===
@@ -41,6 +50,7 @@
         type = type || 'info';
         durationMs = durationMs || 4000;
         var container = document.getElementById('toast-container');
+        if (!container) return;
         var toast = document.createElement('div');
         toast.className = 'toast toast-' + type;
         toast.textContent = message;
@@ -49,17 +59,116 @@
         setTimeout(function () {
             toast.classList.remove('toast-visible');
             toast.addEventListener('transitionend', function () { toast.remove(); });
+            setTimeout(function () { if (toast.parentNode) toast.remove(); }, 400);
         }, durationMs);
+    }
+
+    // === CEF-Safe Prompt & Confirm Modals (window.prompt/confirm can be blocked in UE CEF) ===
+    var activePromptResolver = null;
+
+    function openPromptModal(opts) {
+        return new Promise(function (resolve) {
+            var modal = document.getElementById('hex-prompt-modal');
+            var titleEl = document.getElementById('hex-prompt-title');
+            var msgEl = document.getElementById('hex-prompt-message');
+            var inputEl = document.getElementById('hex-prompt-input');
+            var okBtn = document.getElementById('btn-hex-prompt-ok');
+
+            if (activePromptResolver) {
+                activePromptResolver(null);
+            }
+
+            titleEl.textContent = opts.title || 'Confirm';
+            if (opts.message) {
+                msgEl.textContent = opts.message;
+                msgEl.classList.remove('hidden');
+            } else {
+                msgEl.classList.add('hidden');
+            }
+
+            if (opts.isInput) {
+                inputEl.value = opts.defaultValue || '';
+                inputEl.placeholder = opts.placeholder || '';
+                inputEl.classList.remove('hidden');
+            } else {
+                inputEl.classList.add('hidden');
+            }
+
+            okBtn.textContent = opts.okLabel || 'OK';
+            okBtn.className = opts.danger ? 'btn-danger' : 'btn-primary';
+
+            activePromptResolver = function (accepted) {
+                activePromptResolver = null;
+                modal.classList.add('hidden');
+                if (opts.isInput) {
+                    resolve(accepted ? inputEl.value : null);
+                } else {
+                    resolve(!!accepted);
+                }
+            };
+
+            modal.classList.remove('hidden');
+            if (opts.isInput) {
+                inputEl.focus();
+                inputEl.select();
+            } else {
+                okBtn.focus();
+            }
+        });
+    }
+
+    function showInputModal(title, defaultValue, placeholder) {
+        return openPromptModal({ title: title, defaultValue: defaultValue, placeholder: placeholder, isInput: true, okLabel: 'Save' });
+    }
+
+    function showConfirmModal(title, message, okLabel, danger) {
+        return openPromptModal({ title: title, message: message, isInput: false, okLabel: okLabel || 'Confirm', danger: !!danger });
+    }
+
+    function bindPromptModalEvents() {
+        var modal = document.getElementById('hex-prompt-modal');
+        var inputEl = document.getElementById('hex-prompt-input');
+        document.getElementById('btn-hex-prompt-ok').addEventListener('click', function () {
+            if (activePromptResolver) activePromptResolver(true);
+        });
+        document.getElementById('btn-hex-prompt-cancel').addEventListener('click', function () {
+            if (activePromptResolver) activePromptResolver(false);
+        });
+        document.getElementById('btn-close-hex-prompt').addEventListener('click', function () {
+            if (activePromptResolver) activePromptResolver(false);
+        });
+        modal.addEventListener('keydown', function (e) {
+            if (modal.classList.contains('hidden')) return;
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                if (activePromptResolver) activePromptResolver(false);
+            } else if (e.key === 'Enter' && document.activeElement === inputEl) {
+                e.preventDefault();
+                if (activePromptResolver) activePromptResolver(true);
+            }
+        });
     }
 
     // === Theme ===
     function applyTheme(theme) {
-        if (theme === 'dark') {
+        currentThemeSetting = theme || 'system';
+        var effective = currentThemeSetting;
+        if (effective === 'system' && window.HexAPI && window.HexAPI.isEmbeddedUE()) {
+            effective = 'ue-slate';
+        }
+        if (effective === 'ue-slate') {
+            // Set data-theme="dark" too so mermaid-block.js renders dark diagrams natively
             document.documentElement.setAttribute('data-theme', 'dark');
-        } else if (theme === 'light') {
+            document.documentElement.setAttribute('data-ue-slate', 'true');
+        } else if (effective === 'dark') {
+            document.documentElement.setAttribute('data-theme', 'dark');
+            document.documentElement.removeAttribute('data-ue-slate');
+        } else if (effective === 'light') {
             document.documentElement.setAttribute('data-theme', 'light');
+            document.documentElement.removeAttribute('data-ue-slate');
         } else {
             document.documentElement.removeAttribute('data-theme');
+            document.documentElement.removeAttribute('data-ue-slate');
         }
         updateEditorDarkMode();
     }
@@ -67,59 +176,72 @@
     function updateEditorDarkMode() {
         var isDark = false;
         var manualTheme = document.documentElement.getAttribute('data-theme');
-        if (manualTheme === 'dark') {
+        if (manualTheme === 'dark' || document.documentElement.getAttribute('data-ue-slate') === 'true') {
             isDark = true;
         } else if (manualTheme === 'light') {
             isDark = false;
         } else {
-            // System default
             isDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
         }
         document.body.classList.toggle('dark-editor', isDark);
     }
 
-    // Listen for system theme changes
     if (window.matchMedia) {
         window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', updateEditorDarkMode);
     }
 
-    // === Init ===
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', waitForWails);
-    } else {
-        waitForWails();
+    // === Sidebar Drawer (Embedded UE & Narrow Pane Support) ===
+    function setSidebarDrawerOpen(open) {
+        var layout = document.getElementById('app-layout');
+        var backdrop = document.getElementById('sidebar-backdrop');
+        if (!layout) return;
+        layout.classList.toggle('sidebar-open', !!open);
+        if (backdrop) backdrop.classList.toggle('hidden', !open);
     }
 
-    function waitForWails() {
-        if (window.go && window.go.main && window.go.main.App) {
-            init();
-        } else {
-            var attempts = 0;
-            var interval = setInterval(function () {
-                attempts++;
-                if (window.go && window.go.main && window.go.main.App) {
-                    clearInterval(interval);
-                    init();
-                } else if (attempts > 200) {
-                    clearInterval(interval);
-                }
-            }, 50);
-        }
+    function toggleSidebarDrawer() {
+        var layout = document.getElementById('app-layout');
+        if (!layout) return;
+        setSidebarDrawerOpen(!layout.classList.contains('sidebar-open'));
+    }
+
+    function isNarrowDrawerMode() {
+        return document.body.classList.contains('embed-ue') || window.innerWidth <= 760;
+    }
+
+    // === Boot (Dual-Host via HexAPI.ready) ===
+    function startBoot() {
+        window.HexAPI.ready().then(init);
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', startBoot);
+    } else {
+        startBoot();
     }
 
     async function init() {
-        bindGlobalEvents();
+        if (window.HexAPI.isEmbeddedUE()) {
+            document.body.classList.add('embed-ue');
+        }
 
-        // Load settings and apply theme
+        bindGlobalEvents();
+        bindBackendEvents();
+
+        // Load settings and apply theme (defaults to UE Slate Dark when embedded in UE)
         try {
-            var settings = await window.go.main.App.GetSettings();
+            var settings = await window.HexAPI.call('GetSettings');
             if (settings) {
                 applyTheme(settings.theme);
                 if (settings.autoSaveDelaySecs > 0) {
                     autoSaveDelay = settings.autoSaveDelaySecs * 1000;
                 }
+            } else {
+                applyTheme('system');
             }
-        } catch (e) { /* ignore — settings not critical for boot */ }
+        } catch (e) {
+            applyTheme('system');
+        }
 
         updateEditorDarkMode();
         await routeToCorrectView();
@@ -127,7 +249,7 @@
 
     async function routeToCorrectView() {
         try {
-            var status = await window.go.main.App.GetAuthStatus();
+            var status = await window.HexAPI.call('GetAuthStatus');
 
             if (!status.hasCredentials) {
                 showView('view-credentials');
@@ -146,10 +268,69 @@
                 el.title = email;
             });
 
-            // Check workspaces
-            var workspaces = await window.go.main.App.GetWorkspaces();
+            var workspaces = await window.HexAPI.call('GetWorkspaces');
+
+            // Auto-select workspace by ?driveFolderId=... when launched from Unreal Engine
+            var startupFolderId = !startupRoutingHandled ? window.HexAPI.getStartupDriveFolderId() : '';
+            var startupDoc = !startupRoutingHandled ? window.HexAPI.getStartupDocParams() : null;
+            if (startupFolderId) {
+                startupRoutingHandled = true;
+                var matchedWs = null;
+                try {
+                    matchedWs = await window.HexAPI.call('GetWorkspaceByDriveFolderID', startupFolderId);
+                } catch (e) { /* fallback to local list scan */ }
+                if (!matchedWs && Array.isArray(workspaces)) {
+                    for (var i = 0; i < workspaces.length; i++) {
+                        if (workspaces[i].driveFolderId === startupFolderId) {
+                            matchedWs = workspaces[i];
+                            break;
+                        }
+                    }
+                }
+                if (matchedWs && matchedWs.id) {
+                    await openWorkspace(matchedWs.id);
+                    if (startupDoc && (startupDoc.docId || startupDoc.driveFileId || startupDoc.path)) {
+                        await openDocumentByRef(startupDoc);
+                    }
+                    return;
+                }
+
+                // Not yet joined locally — show workspaces/path-choice underneath and prompt 1-click Join
+                if (!workspaces || workspaces.length === 0) {
+                    showView('view-path-choice');
+                } else {
+                    showWorkspacesView(workspaces);
+                }
+                await promptOneClickJoinWorkspace(startupFolderId);
+                return;
+            }
+
+            // If launched with ?docId / ?driveFileId / ?path without driveFolderId, open active/first workspace
+            if (!startupRoutingHandled && startupDoc && (startupDoc.docId || startupDoc.driveFileId || startupDoc.path)) {
+                startupRoutingHandled = true;
+                var activeWs = null;
+                try { activeWs = await window.HexAPI.call('GetActiveWorkspace'); } catch (e) { /* ignore */ }
+                var targetWs = activeWs || (workspaces && workspaces.length ? workspaces[0] : null);
+                if (targetWs && targetWs.id) {
+                    await openWorkspace(targetWs.id);
+                    await openDocumentByRef(startupDoc);
+                    return;
+                }
+            }
+
+            // If embedded in UE and there is already an active workspace (or single workspace), open it directly
+            if (!startupRoutingHandled && window.HexAPI.isEmbeddedUE() && workspaces && workspaces.length > 0) {
+                startupRoutingHandled = true;
+                var curWs = null;
+                try { curWs = await window.HexAPI.call('GetActiveWorkspace'); } catch (e) { /* ignore */ }
+                var pick = curWs || (workspaces.length === 1 ? workspaces[0] : null);
+                if (pick && pick.id) {
+                    await openWorkspace(pick.id);
+                    return;
+                }
+            }
+
             if (!workspaces || workspaces.length === 0) {
-                // No workspaces — show path choice (Create vs Join)
                 showView('view-path-choice');
             } else {
                 showWorkspacesView(workspaces);
@@ -158,6 +339,64 @@
             console.error('Route error:', e);
             showView('view-credentials');
         }
+    }
+
+    // === 1-Click Join Workspace Prompt (UE ?driveFolderId=...) ===
+    async function promptOneClickJoinWorkspace(driveFolderId) {
+        var modal = document.getElementById('ue-join-modal');
+        var descEl = document.getElementById('ue-join-folder-desc');
+        var nameInput = document.getElementById('ue-join-ws-name');
+        var confirmBtn = document.getElementById('btn-ue-join-confirm');
+
+        pendingUEJoinFolder = { id: driveFolderId, name: 'Unreal Project Wiki' };
+        descEl.textContent = 'Looking up shared Google Drive folder for this Unreal project...';
+        nameInput.value = '';
+        confirmBtn.disabled = true;
+        modal.classList.remove('hidden');
+
+        try {
+            var folderUrl = 'https://drive.google.com/drive/folders/' + driveFolderId;
+            var folder = await window.HexAPI.call('ResolveFolderLink', folderUrl);
+            var folderName = (folder && folder.name) ? folder.name : 'Unreal Project Wiki';
+            pendingUEJoinFolder = { id: (folder && folder.id) || driveFolderId, name: folderName };
+            descEl.textContent = 'This Unreal project uses the shared Google Drive folder "' + folderName + '". Join it with one click to sync pages and Unreal links.';
+            nameInput.value = folderName;
+            confirmBtn.disabled = false;
+        } catch (e) {
+            descEl.textContent = 'Could not automatically inspect Drive folder (' + (e.message || e) + '). You can still join by ID or choose another workspace.';
+            nameInput.value = 'Unreal Project Wiki';
+            confirmBtn.disabled = false;
+        }
+    }
+
+    function bindUEJoinModalEvents() {
+        var modal = document.getElementById('ue-join-modal');
+        function closeJoinModal() {
+            modal.classList.add('hidden');
+            pendingUEJoinFolder = null;
+        }
+        document.getElementById('btn-close-ue-join').addEventListener('click', closeJoinModal);
+        document.getElementById('btn-ue-join-other').addEventListener('click', closeJoinModal);
+        document.getElementById('btn-ue-join-confirm').addEventListener('click', async function () {
+            if (!pendingUEJoinFolder) return;
+            var btn = this;
+            btn.disabled = true;
+            var wsName = document.getElementById('ue-join-ws-name').value.trim() || pendingUEJoinFolder.name || 'Unreal Project Wiki';
+            try {
+                var ws = await window.HexAPI.call('CreateWorkspace', wsName, pendingUEJoinFolder.id);
+                closeJoinModal();
+                showToast('Joined workspace "' + wsName + '"', 'success');
+                if (ws && ws.id) {
+                    await openWorkspace(ws.id);
+                } else {
+                    var list = await window.HexAPI.call('GetWorkspaces');
+                    showWorkspacesView(list);
+                }
+            } catch (e) {
+                showToast('Error joining workspace: ' + (e.message || e), 'error');
+                btn.disabled = false;
+            }
+        });
     }
 
     // === Credentials View ===
@@ -173,7 +412,7 @@
                 return;
             }
             try {
-                await window.go.main.App.ImportCredentials(json);
+                await window.HexAPI.call('ImportCredentials', json);
                 showView('view-signin');
             } catch (e) {
                 errEl.textContent = 'Error: ' + (e.message || e);
@@ -183,7 +422,7 @@
 
         document.getElementById('link-gcp').addEventListener('click', function (e) {
             e.preventDefault();
-            if (window.runtime) window.runtime.BrowserOpenURL('https://console.cloud.google.com/apis/credentials');
+            window.HexAPI.openExternalURL('https://console.cloud.google.com/apis/credentials');
         });
     }
 
@@ -196,7 +435,7 @@
             errEl.classList.add('hidden');
 
             try {
-                await window.go.main.App.StartOAuthFlow();
+                await window.HexAPI.call('StartOAuthFlow');
             } catch (e) {
                 errEl.textContent = 'Error: ' + (e.message || e);
                 errEl.classList.remove('hidden');
@@ -204,36 +443,264 @@
             }
         });
 
-        // Advanced: let power users provide their own OAuth credentials
         document.getElementById('btn-custom-credentials').addEventListener('click', function () {
             showView('view-credentials');
         });
+    }
 
-        // Listen for auth completion from Wails event
-        if (window.runtime) {
-            window.runtime.EventsOn('auth:complete', async function () {
-                await window.go.main.App.OnAuthComplete();
-                await routeToCorrectView();
-            });
-            window.runtime.EventsOn('auth:error', function (msg) {
-                var errEl = document.getElementById('signin-error');
-                errEl.textContent = 'Auth error: ' + msg;
-                errEl.classList.remove('hidden');
-                document.getElementById('signin-waiting').classList.add('hidden');
-            });
-            // Listen for backend notifications
-            window.runtime.EventsOn('notification', function (data) {
-                showToast(data.message, data.level);
-            });
-            window.runtime.EventsOn('settings:changed', function (s) {
-                if (s && s.theme) applyTheme(s.theme);
-                if (s && s.autoSaveDelaySecs > 0) autoSaveDelay = s.autoSaveDelaySecs * 1000;
-            });
+    // === Backend Real-Time Events (Wails EventsOn + WebSocket via HexAPI.on) ===
+    function bindBackendEvents() {
+        window.HexAPI.on('auth:complete', async function () {
+            await window.HexAPI.call('OnAuthComplete');
+            await routeToCorrectView();
+        });
 
-            // Refresh tree when sync pulls new published pages
-            window.runtime.EventsOn('sync:docs-updated', function () {
-                loadTree();
+        window.HexAPI.on('auth:error', function (msg) {
+            var errEl = document.getElementById('signin-error');
+            errEl.textContent = 'Auth error: ' + (typeof msg === 'string' ? msg : JSON.stringify(msg));
+            errEl.classList.remove('hidden');
+            document.getElementById('signin-waiting').classList.add('hidden');
+        });
+
+        window.HexAPI.on('notification', function (data) {
+            if (data && data.message) {
+                showToast(data.message, data.level || 'info');
+            }
+        });
+
+        window.HexAPI.on('settings:changed', function (s) {
+            if (s && s.theme) applyTheme(s.theme);
+            if (s && s.autoSaveDelaySecs > 0) autoSaveDelay = s.autoSaveDelaySecs * 1000;
+        });
+
+        window.HexAPI.on('tree:changed', function () {
+            if (activeWorkspace) loadTree();
+        });
+
+        // Drive Sync Updates (hot-reload open doc or show non-destructive banner; close if deleted)
+        window.HexAPI.on('sync:docs-updated', async function (payload) {
+            var updatedIds = [];
+            var deletedIds = [];
+            if (Array.isArray(payload)) {
+                updatedIds = payload;
+            } else if (payload && typeof payload === 'object') {
+                updatedIds = Array.isArray(payload.updatedIds) ? payload.updatedIds : [];
+                deletedIds = Array.isArray(payload.deletedIds) ? payload.deletedIds : [];
+            }
+
+            updateRemoteUpdatesBadge(0, []);
+            await loadTree();
+
+            if (!currentDocId) return;
+
+            if (deletedIds.indexOf(currentDocId) !== -1) {
+                closeCurrentEditor();
+                showToast('This page was deleted on Google Drive', 'warning', 5000);
+                return;
+            }
+
+            if (updatedIds.indexOf(currentDocId) !== -1) {
+                try {
+                    var fresh = await window.HexAPI.call('GetDocument', currentDocId);
+                    if (!fresh) return;
+                    if (!window.__hexnoteHasUnsaved) {
+                        applyDocumentToEditorAtomically(fresh);
+                        showToast('Reloaded latest changes from Drive', 'info', 2500);
+                    } else {
+                        showDocUpdateBanner('Updated on Drive while you have unsaved edits.', 'Reload', {
+                            source: 'drive',
+                            doc: fresh,
+                        });
+                    }
+                } catch (e) {
+                    console.error('sync:docs-updated reload error:', e);
+                }
+            }
+        });
+
+        // AI / MCP / Other Window External Document Updates
+        window.HexAPI.on('doc:external-update', async function (data) {
+            if (activeWorkspace) loadTree();
+            if (!data || !data.docId || data.docId !== currentDocId) return;
+
+            var source = data.source || 'external';
+            var isAI = source === 'ai';
+            var docPayload = {
+                id: data.docId,
+                title: data.title,
+                content: data.content,
+                status: 'draft',
+                driveFileId: null,
+            };
+
+            // Preserve driveFileId metadata from tree if available
+            var node = findTreeNode(tree, data.docId);
+            if (node && node.document) {
+                docPayload.driveFileId = node.document.driveFileId || '';
+                if (docPayload.title === undefined) docPayload.title = node.document.title;
+            }
+
+            if (!window.__hexnoteHasUnsaved) {
+                applyDocumentToEditorAtomically(docPayload);
+                showToast(isAI ? 'Updated by AI' : 'Updated externally', 'info', 2500);
+            } else {
+                var label = isAI ? 'AI updated this doc' : 'This doc was updated externally';
+                showDocUpdateBanner(label + ' while you have unsaved changes.', 'Apply', {
+                    source: source,
+                    doc: docPayload,
+                });
+            }
+        });
+
+        // Unreal Engine -> Open Document in HexNote
+        window.HexAPI.on('ue:open-doc', function (data) {
+            if (!data) return;
+            openDocumentByRef({
+                docId: data.docId || '',
+                driveFileId: data.driveFileId || '',
+                path: data.path || '',
             });
+        });
+
+        // Unreal Engine -> Insert Reference into Active Page
+        window.HexAPI.on('ue:insert-ref', function (data) {
+            if (!data || !window.HexUELinks) return;
+            var refs = (Array.isArray(data.refs) && data.refs.length)
+                ? data.refs
+                : (data.uri ? [{ uri: data.uri, label: data.label, refType: data.refType }] : []);
+            if (refs.length) {
+                window.HexUELinks.insertRefs(refs);
+            }
+        });
+
+        // Teammate pushed new changes to Drive
+        window.HexAPI.on('collab:remote-updates', function (data) {
+            if (!data) return;
+            updateRemoteUpdatesBadge(data.count || 0, data.titles || []);
+        });
+
+        // When WebSocket reconnects in HTTP/UE mode, refresh UE status
+        window.HexAPI.on('ws:connected', function () {
+            if (window.HexUELinks) window.HexUELinks.refreshUEStatus();
+        });
+    }
+
+    // === Non-Destructive External / Drive Update Banner ===
+    function showDocUpdateBanner(message, applyLabel, payload) {
+        clearTimeout(saveTimeout);
+        pendingExternalUpdate = payload;
+        var banner = document.getElementById('doc-update-banner');
+        var textEl = document.getElementById('doc-update-banner-text');
+        var applyBtn = document.getElementById('btn-banner-apply');
+        if (!banner) return;
+        textEl.textContent = message;
+        applyBtn.textContent = applyLabel || 'Apply';
+        banner.classList.remove('hidden');
+    }
+
+    function hideDocUpdateBanner() {
+        pendingExternalUpdate = null;
+        var banner = document.getElementById('doc-update-banner');
+        if (banner) banner.classList.add('hidden');
+    }
+
+    function bindBannerEvents() {
+        document.getElementById('btn-banner-apply').addEventListener('click', function () {
+            if (!pendingExternalUpdate || !pendingExternalUpdate.doc) {
+                hideDocUpdateBanner();
+                return;
+            }
+            var doc = pendingExternalUpdate.doc;
+            var src = pendingExternalUpdate.source;
+            hideDocUpdateBanner();
+            applyDocumentToEditorAtomically(doc);
+            showToast(src === 'drive' ? 'Reloaded Drive version' : 'Applied external update', 'success', 2500);
+        });
+
+        document.getElementById('btn-banner-keep').addEventListener('click', function () {
+            hideDocUpdateBanner();
+            saveNow();
+            showToast('Kept your local edits', 'info', 2000);
+        });
+    }
+
+    // Atomically replaces editor content + title + baseline without letting auto-save clobber it.
+    function applyDocumentToEditorAtomically(doc) {
+        if (!doc || !editor) return;
+        clearTimeout(saveTimeout);
+        isApplyingExternalUpdate = true;
+        try {
+            lastKnownTitle = doc.title || '';
+            document.getElementById('doc-title').value = lastKnownTitle;
+            editor.commands.setContent(doc.content || '', false);
+            // Capture TipTap's normalized Markdown output as the baseline so minor syntax
+            // differences (e.g. `*` vs `-` lists) never falsely dirty read-only docs on switch.
+            lastKnownContent = (editor.storage && editor.storage.markdown)
+                ? editor.storage.markdown.getMarkdown()
+                : (doc.content || '');
+            window.__hexnoteHasUnsaved = false;
+            setSaveStatus('Saved');
+            updatePublishButtonForDoc(doc);
+        } finally {
+            isApplyingExternalUpdate = false;
+        }
+        hideDocUpdateBanner();
+        if (window.HexUELinks) {
+            window.HexUELinks.validateDocumentLinks();
+        }
+    }
+
+    function updatePublishButtonForDoc(doc) {
+        var publishBtn = document.getElementById('btn-publish');
+        if (!publishBtn) return;
+        if (doc && doc.status === 'draft') {
+            publishBtn.style.display = '';
+            publishBtn.textContent = doc.driveFileId ? 'Publish Changes' : 'Publish';
+        } else {
+            publishBtn.style.display = 'none';
+        }
+    }
+
+    function closeCurrentEditor() {
+        currentDocId = null;
+        window.__hexnoteHasUnsaved = false;
+        clearTimeout(saveTimeout);
+        hideDocUpdateBanner();
+        document.getElementById('editor-container').classList.add('hidden');
+        updateEmptyState();
+    }
+
+    // === Remote Updates Badge ===
+    function updateRemoteUpdatesBadge(count, titles) {
+        var badge = document.getElementById('sync-remote-badge');
+        var btn = document.getElementById('btn-sync');
+        if (!badge || !btn) return;
+        if (count > 0) {
+            badge.textContent = count > 9 ? '9+' : String(count);
+            badge.classList.remove('hidden');
+            var summary = (titles && titles.length)
+                ? 'Remote updates available (' + count + '): ' + titles.slice(0, 5).join(', ')
+                : count + ' remote update' + (count === 1 ? '' : 's') + ' available — click to sync';
+            btn.title = summary;
+        } else {
+            badge.classList.add('hidden');
+            badge.textContent = '';
+            btn.title = 'Sync with Drive';
+        }
+    }
+
+    function startRemoteUpdatePolling() {
+        stopRemoteUpdatePolling();
+        remoteCheckTimer = setInterval(function () {
+            if (!activeWorkspace || document.hidden) return;
+            window.HexAPI.call('CheckRemoteUpdates').catch(function () { /* silent background check */ });
+        }, 60000);
+    }
+
+    function stopRemoteUpdatePolling() {
+        if (remoteCheckTimer) {
+            clearInterval(remoteCheckTimer);
+            remoteCheckTimer = null;
         }
     }
 
@@ -252,25 +719,22 @@
         noWs.classList.add('hidden');
         grid.innerHTML = workspaces.map(function (ws) {
             var synced = ws.lastSyncedAt ? 'Last synced: ' + new Date(ws.lastSyncedAt).toLocaleString() : 'Never synced';
-            return '<div class="workspace-card" data-id="' + ws.id + '" data-name="' + escapeHtml(ws.name) + '">' +
+            return '<div class="workspace-card" data-id="' + escapeHtml(ws.id) + '" data-name="' + escapeHtml(ws.name) + '">' +
                 '<div class="workspace-card-body">' +
                 '<h3>' + escapeHtml(ws.name) + '</h3>' +
-                '<p class="workspace-meta">' + synced + '</p>' +
+                '<p class="workspace-meta">' + escapeHtml(synced) + '</p>' +
                 '</div>' +
-                '<button class="ws-menu-btn" data-id="' + ws.id + '" data-name="' + escapeHtml(ws.name) + '" title="Options">\u22EE</button>' +
+                '<button class="ws-menu-btn" data-id="' + escapeHtml(ws.id) + '" data-name="' + escapeHtml(ws.name) + '" title="Options">\u22EE</button>' +
                 '</div>';
         }).join('');
 
-        // Click card body → open workspace
         grid.querySelectorAll('.workspace-card').forEach(function (card) {
             card.addEventListener('click', function (e) {
-                // Don't open if they clicked the menu button
                 if (e.target.closest('.ws-menu-btn')) return;
                 openWorkspace(card.dataset.id);
             });
         });
 
-        // Three-dot menu button
         grid.querySelectorAll('.ws-menu-btn').forEach(function (btn) {
             btn.addEventListener('click', function (e) {
                 e.stopPropagation();
@@ -278,7 +742,6 @@
             });
         });
 
-        // Right-click on card → context menu
         grid.querySelectorAll('.workspace-card').forEach(function (card) {
             card.addEventListener('contextmenu', function (e) {
                 e.preventDefault();
@@ -287,12 +750,11 @@
             });
         });
 
-        // Right-click on empty grid space → new workspace
-        grid.addEventListener('contextmenu', function (e) {
+        grid.oncontextmenu = function (e) {
             if (e.target.closest('.workspace-card')) return;
             e.preventDefault();
             showWsContextMenu(e, null, null);
-        });
+        };
     }
 
     var wsContextTargetId = null;
@@ -319,24 +781,35 @@
     async function onWsContextAction(e) {
         var action = e.target.dataset.action;
         document.getElementById('ws-context-menu').classList.add('hidden');
+        var targetId = wsContextTargetId;
+        var targetName = wsContextTargetName;
+        wsContextTargetId = null;
+        wsContextTargetName = null;
+
         switch (action) {
             case 'ws-open':
-                if (wsContextTargetId) openWorkspace(wsContextTargetId);
+                if (targetId) openWorkspace(targetId);
                 break;
             case 'ws-rename':
-                if (!wsContextTargetId) break;
-                var newName = prompt('Rename workspace:', wsContextTargetName);
+                if (!targetId) break;
+                var newName = await showInputModal('Rename Workspace', targetName, 'Workspace name');
                 if (newName && newName.trim()) {
-                    await window.go.main.App.RenameWorkspace(wsContextTargetId, newName.trim());
-                    var ws = await window.go.main.App.GetWorkspaces();
+                    await window.HexAPI.call('RenameWorkspace', targetId, newName.trim());
+                    var ws = await window.HexAPI.call('GetWorkspaces');
                     showWorkspacesView(ws);
                 }
                 break;
             case 'ws-delete':
-                if (!wsContextTargetId) break;
-                if (confirm('Delete workspace "' + wsContextTargetName + '"? Local data will be removed. Google Drive folder is not affected.')) {
-                    await window.go.main.App.DeleteWorkspace(wsContextTargetId);
-                    var ws2 = await window.go.main.App.GetWorkspaces();
+                if (!targetId) break;
+                var okDel = await showConfirmModal(
+                    'Delete Workspace',
+                    'Delete workspace "' + targetName + '"? Local data will be removed. Google Drive folder is not affected.',
+                    'Delete',
+                    true
+                );
+                if (okDel) {
+                    await window.HexAPI.call('DeleteWorkspace', targetId);
+                    var ws2 = await window.HexAPI.call('GetWorkspaces');
                     showWorkspacesView(ws2);
                 }
                 break;
@@ -344,19 +817,16 @@
                 document.getElementById('btn-add-workspace').click();
                 break;
             case 'ws-permissions':
-                if (!wsContextTargetId) break;
-                // Open the workspace first, then show the sharing modal
-                await openWorkspace(wsContextTargetId);
+                if (!targetId) break;
+                await openWorkspace(targetId);
                 document.getElementById('sharing-modal').classList.remove('hidden');
                 loadMembers();
                 break;
         }
-        wsContextTargetId = null;
-        wsContextTargetName = null;
     }
 
     async function doSignOut() {
-        await window.go.main.App.SignOut();
+        await window.HexAPI.call('SignOut');
         showView('view-signin');
     }
 
@@ -367,11 +837,9 @@
 
         document.getElementById('btn-signout').addEventListener('click', doSignOut);
 
-        // Workspace context menu actions
         document.querySelectorAll('#ws-context-menu button').forEach(function (btn) {
             btn.addEventListener('click', onWsContextAction);
         });
-        // Close workspace context menu on click elsewhere
         document.addEventListener('click', function () {
             document.getElementById('ws-context-menu').classList.add('hidden');
         });
@@ -379,15 +847,18 @@
 
     async function openWorkspace(wsId) {
         try {
-            activeWorkspace = await window.go.main.App.SwitchWorkspace(wsId);
+            activeWorkspace = await window.HexAPI.call('SwitchWorkspace', wsId);
             showView('view-editor');
             document.getElementById('workspace-title').textContent = activeWorkspace.name;
             initEditorIfNeeded();
             currentDocId = null;
+            hideDocUpdateBanner();
             document.getElementById('editor-container').classList.add('hidden');
             document.getElementById('empty-state').classList.remove('hidden');
+            setSidebarDrawerOpen(false);
+            updateRemoteUpdatesBadge(0, []);
             await loadTree();
-            // Pull published pages from Drive
+            startRemoteUpdatePolling();
             triggerSync();
         } catch (e) {
             console.error('Open workspace error:', e);
@@ -395,7 +866,6 @@
         }
     }
 
-    // === Folder Picker / Onboarding ===
     // === Path Choice (Create vs Join) ===
     function bindPathChoiceEvents() {
         document.getElementById('btn-path-create').addEventListener('click', function () {
@@ -419,7 +889,7 @@
             if (!name) return;
             var parentId = currentFolderPath[currentFolderPath.length - 1].id;
             try {
-                await window.go.main.App.CreateDriveFolder(name, parentId);
+                await window.HexAPI.call('CreateDriveFolder', name, parentId);
                 document.getElementById('new-folder-name').value = '';
                 loadFolders(parentId);
                 showToast('Folder created', 'success');
@@ -433,8 +903,8 @@
             var current = currentFolderPath[currentFolderPath.length - 1];
             if (!name) name = current.name;
             try {
-                await window.go.main.App.CreateWorkspace(name, current.id);
-                var workspaces = await window.go.main.App.GetWorkspaces();
+                await window.HexAPI.call('CreateWorkspace', name, current.id);
+                var workspaces = await window.HexAPI.call('GetWorkspaces');
                 showToast('Workspace created!', 'success');
                 showWorkspacesView(workspaces);
             } catch (e) {
@@ -443,7 +913,7 @@
         });
 
         document.getElementById('btn-back-to-workspaces').addEventListener('click', async function () {
-            var workspaces = await window.go.main.App.GetWorkspaces();
+            var workspaces = await window.HexAPI.call('GetWorkspaces');
             if (!workspaces || workspaces.length === 0) {
                 showView('view-path-choice');
             } else {
@@ -463,7 +933,6 @@
             searchTimeout = setTimeout(function () { loadSharedFolders(query); }, 300);
         });
 
-        // Paste folder link
         document.getElementById('btn-resolve-link').addEventListener('click', async function () {
             var link = document.getElementById('paste-folder-link').value.trim();
             var resultEl = document.getElementById('paste-link-result');
@@ -471,13 +940,12 @@
             resultEl.textContent = 'Looking up folder...';
             resultEl.classList.remove('hidden');
             try {
-                var folder = await window.go.main.App.ResolveFolderLink(link);
+                var folder = await window.HexAPI.call('ResolveFolderLink', link);
                 selectedSharedFolder = { id: folder.id, name: folder.name };
                 resultEl.textContent = 'Found: ' + folder.name;
                 resultEl.className = 'status-text status-success';
                 document.getElementById('join-workspace-name').placeholder = folder.name;
                 document.getElementById('btn-join-select').disabled = false;
-                // Deselect any list selection
                 document.querySelectorAll('#shared-folder-list .folder-item').forEach(function (b) { b.classList.remove('selected'); });
             } catch (e) {
                 resultEl.textContent = 'Error: ' + (e.message || e);
@@ -495,8 +963,8 @@
             if (!selectedSharedFolder) return;
             var name = document.getElementById('join-workspace-name').value.trim() || selectedSharedFolder.name;
             try {
-                await window.go.main.App.CreateWorkspace(name, selectedSharedFolder.id);
-                var workspaces = await window.go.main.App.GetWorkspaces();
+                await window.HexAPI.call('CreateWorkspace', name, selectedSharedFolder.id);
+                var workspaces = await window.HexAPI.call('GetWorkspaces');
                 showToast('Workspace joined!', 'success');
                 showWorkspacesView(workspaces);
             } catch (e) {
@@ -520,7 +988,7 @@
         document.getElementById('btn-join-select').disabled = true;
 
         try {
-            var folders = await window.go.main.App.SearchSharedFolders(query);
+            var folders = await window.HexAPI.call('SearchSharedFolders', query);
             loadingEl.classList.add('hidden');
 
             if (!folders || folders.length === 0) {
@@ -529,7 +997,7 @@
             }
 
             listEl.innerHTML = folders.map(function (f) {
-                return '<button class="folder-item" data-id="' + f.id + '" data-name="' + escapeHtml(f.name) + '">' +
+                return '<button class="folder-item" data-id="' + escapeHtml(f.id) + '" data-name="' + escapeHtml(f.name) + '">' +
                     '<svg width="20" height="20" viewBox="0 0 16 16" fill="none"><path d="M2 4h4l2 2h6v7H2V4z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>' +
                     '<span>' + escapeHtml(f.name) + '</span>' +
                     '<span class="folder-shared-badge">Shared</span>' +
@@ -558,7 +1026,7 @@
         loadingEl.classList.remove('hidden');
 
         try {
-            var folders = await window.go.main.App.ListDriveFolders(parentId);
+            var folders = await window.HexAPI.call('ListDriveFolders', parentId);
             loadingEl.classList.add('hidden');
 
             if (!folders || folders.length === 0) {
@@ -567,7 +1035,7 @@
             }
 
             listEl.innerHTML = folders.map(function (f) {
-                return '<button class="folder-item" data-id="' + f.id + '" data-name="' + escapeHtml(f.name) + '">' +
+                return '<button class="folder-item" data-id="' + escapeHtml(f.id) + '" data-name="' + escapeHtml(f.name) + '">' +
                     '<svg width="20" height="20" viewBox="0 0 16 16" fill="none"><path d="M2 4h4l2 2h6v7H2V4z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>' +
                     '<span>' + escapeHtml(f.name) + '</span>' +
                     '</button>';
@@ -594,7 +1062,7 @@
 
         el.querySelectorAll('.breadcrumb-item').forEach(function (btn) {
             btn.addEventListener('click', function () {
-                var idx = parseInt(btn.dataset.idx);
+                var idx = parseInt(btn.dataset.idx, 10);
                 currentFolderPath = currentFolderPath.slice(0, idx + 1);
                 renderBreadcrumb();
                 loadFolders(currentFolderPath[idx].id);
@@ -612,63 +1080,78 @@
             extensions: [
                 TipTap.StarterKit,
                 TipTap.Image.configure({ inline: false, allowBase64: false, HTMLAttributes: { draggable: 'true' } }),
-                TipTap.Placeholder.configure({ placeholder: 'Start writing...' }),
+                TipTap.Placeholder.configure({ placeholder: 'Start writing... (Type [[ or @ue: to link Unreal assets)' }),
                 TipTap.Table.configure({ resizable: true }),
                 TipTap.TableRow,
                 TipTap.TableCell,
                 TipTap.TableHeader,
                 TipTap.TaskList,
                 TipTap.TaskItem.configure({ nested: true }),
-                TipTap.Link.configure({ openOnClick: false }),
+                TipTap.Link.configure({ openOnClick: false, protocols: ['ue', 'hexnote'] }),
                 TipTap.Markdown,
             ],
             onUpdate: function () { onEditorChange(); },
             editorProps: {
                 handleDrop: function (view, event, slice, moved) {
-                    // If this is an internal ProseMirror drag (moved=true), let it handle natively
                     if (moved) return false;
-                    // Handle image files dropped from OS
-                    if (event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files.length) {
-                        handleImageFiles(event.dataTransfer.files, view, event);
-                        return true;
-                    }
-                    return false;
+                    var files = imageFilesOf(event.dataTransfer && event.dataTransfer.files);
+                    if (!files.length) return false;
+                    event.preventDefault();
+                    var hit = view.posAtCoords({ left: event.clientX, top: event.clientY });
+                    handleImageFiles(files, hit ? hit.pos : null);
+                    return true;
                 },
                 handlePaste: function (view, event) {
-                    var items = event.clipboardData && event.clipboardData.items;
-                    if (items) {
-                        for (var i = 0; i < items.length; i++) {
-                            if (items[i].type.indexOf('image') === 0) {
-                                event.preventDefault();
-                                uploadAndInsertImage(items[i].getAsFile());
-                                return true;
-                            }
+                    var items = (event.clipboardData && event.clipboardData.items) || [];
+                    var files = [];
+                    for (var i = 0; i < items.length; i++) {
+                        if (items[i].kind === 'file' && items[i].type.indexOf('image/') === 0) {
+                            var f = items[i].getAsFile();
+                            if (f) files.push(f);
                         }
                     }
-                    return false;
+                    if (!files.length) return false;
+                    event.preventDefault();
+                    handleImageFiles(files, null);
+                    return true;
                 },
             },
         });
 
-        // Render ```mermaid code blocks as diagrams (see mermaid-block.js)
+        // Render ```mermaid code blocks as diagrams
         HexMermaid.attach(editor);
 
-        // Build the toolbar for TipTap (it doesn't include one by default)
+        // Attach Unreal smart links, hover popover, paste converter, [[ / @ue: picker & drop receiver
+        if (window.HexUELinks) {
+            window.HexUELinks.attach(editor, {
+                onToast: showToast,
+                onOpenHexNoteLink: function (parsed) { openDocumentByRef(parsed); },
+                isDocOpen: function () { return !!currentDocId; },
+            });
+        }
+
         buildEditorToolbar();
     }
 
-    async function uploadAndInsertImage(file) {
-        var url = await uploadImageBlob(file);
-        if (url && editor) {
-            editor.chain().focus().setImage({ src: url, alt: file.name || 'image' }).run();
-        }
+    function imageFilesOf(fileList) {
+        return Array.prototype.filter.call(fileList || [], function (f) {
+            return f && f.type && f.type.indexOf('image/') === 0;
+        });
     }
 
-    async function handleImageFiles(files, view, event) {
+    async function handleImageFiles(files, pos) {
+        files = imageFilesOf(files);
+        var nodes = [];
         for (var i = 0; i < files.length; i++) {
-            if (!files[i].type.startsWith('image/')) continue;
-            await uploadAndInsertImage(files[i]);
+            var url = await uploadImageBlob(files[i]);
+            if (url) nodes.push({ type: 'image', attrs: { src: url, alt: files[i].name || 'image' } });
         }
+        if (!nodes.length || !editor) return;
+
+        var docSize = editor.state.doc.content.size;
+        var at = (typeof pos === 'number') ? pos : editor.state.selection.to;
+        at = Math.max(0, Math.min(at, docSize));
+        editor.chain().focus().insertContentAt(at, nodes).run();
     }
 
     async function uploadImageBlob(blob) {
@@ -677,7 +1160,7 @@
             reader.onload = async function () {
                 try {
                     var base64 = reader.result.split(',')[1];
-                    var url = await window.go.main.App.UploadImage(base64, blob.name || 'image.png');
+                    var url = await window.HexAPI.call('UploadImage', base64, blob.name || 'image.png');
                     url = url.replace(/^\/+/, '/');
                     resolve(url);
                 } catch (e) {
@@ -692,6 +1175,9 @@
     function buildEditorToolbar() {
         var toolbar = document.createElement('div');
         toolbar.className = 'editor-toolbar';
+
+        var linkSvg = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M6.5 9.5l3-3M5 7.5L3.75 8.75a2.5 2.5 0 003.5 3.5L8.5 11M11 8.5l1.25-1.25a2.5 2.5 0 00-3.5-3.5L7.5 5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
+        var camSvg = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M2 5.5A1.5 1.5 0 013.5 4h1.3l.9-1.5h4.6l.9 1.5h1.3A1.5 1.5 0 0114 5.5v6.5a1.5 1.5 0 01-1.5 1.5h-9A1.5 1.5 0 012 12V5.5z" stroke="currentColor" stroke-width="1.4"/><circle cx="8" cy="8.7" r="2.2" stroke="currentColor" stroke-width="1.4"/></svg>';
 
         var groups = [
             [
@@ -721,14 +1207,32 @@
                         var input = document.createElement('input');
                         input.type = 'file';
                         input.accept = 'image/*';
-                        input.onchange = function () { if (input.files[0]) uploadAndInsertImage(input.files[0]); };
+                        input.multiple = true;
+                        input.onchange = function () { handleImageFiles(input.files, null); };
                         input.click();
                     }
+                },
+                {
+                    html: linkSvg, title: 'Insert Link', cmd: function () {
+                        if (window.HexUELinks) window.HexUELinks.openInsertLinkDialog();
+                    }, active: function () { return editor.isActive('link'); }
                 },
             ],
             [
                 { label: '{}', title: 'Code Block', cmd: function () { editor.chain().focus().toggleCodeBlock().run(); }, active: function () { return editor.isActive('codeBlock'); } },
-                { label: '⎇', title: 'Mermaid Diagram', cmd: function () { HexMermaid.insert(editor); }, active: function () { return HexMermaid.isActive(editor); } },
+                { label: '\u2387', title: 'Mermaid Diagram', cmd: function () { HexMermaid.insert(editor); }, active: function () { return HexMermaid.isActive(editor); } },
+            ],
+            [
+                {
+                    label: 'UE Ref', title: 'Insert Unreal Reference ([[ or @ue:)', className: 'toolbar-btn-ue', cmd: function () {
+                        if (window.HexUELinks) window.HexUELinks.openPicker();
+                    }
+                },
+                {
+                    html: camSvg, title: 'Capture Unreal Viewport', className: 'toolbar-btn-ue', cmd: function () {
+                        if (window.HexUELinks) window.HexUELinks.captureAndInsertViewport();
+                    }
+                },
             ],
         ];
 
@@ -740,8 +1244,10 @@
             }
             group.forEach(function (btn) {
                 var el = document.createElement('button');
-                el.className = 'toolbar-btn';
-                el.textContent = btn.label;
+                el.type = 'button';
+                el.className = 'toolbar-btn' + (btn.className ? ' ' + btn.className : '');
+                if (btn.html) el.innerHTML = btn.html;
+                else el.textContent = btn.label;
                 el.title = btn.title || btn.label;
                 if (btn.style) el.setAttribute('style', btn.style);
                 el.addEventListener('click', function (e) { e.preventDefault(); btn.cmd(); updateToolbarState(); });
@@ -749,11 +1255,9 @@
             });
         });
 
-        // Insert toolbar before the ProseMirror editor
         var editorEl = document.getElementById('editor');
         editorEl.parentNode.insertBefore(toolbar, editorEl);
 
-        // Update active states on selection change
         editor.on('selectionUpdate', updateToolbarState);
         editor.on('update', updateToolbarState);
 
@@ -781,6 +1285,23 @@
         document.getElementById('btn-create-first').addEventListener('click', function () { createDocument('', false); });
         document.getElementById('btn-delete-doc').addEventListener('click', deleteCurrentDoc);
 
+        // Sidebar drawer toggles for embedded UE / narrow panes
+        document.getElementById('btn-toggle-sidebar').addEventListener('click', toggleSidebarDrawer);
+        document.getElementById('btn-toggle-sidebar-empty').addEventListener('click', toggleSidebarDrawer);
+        document.getElementById('btn-close-sidebar').addEventListener('click', function () { setSidebarDrawerOpen(false); });
+        document.getElementById('sidebar-backdrop').addEventListener('click', function () { setSidebarDrawerOpen(false); });
+
+        // Click UE status pill to manually refresh connection status
+        document.getElementById('ue-status-badge').addEventListener('click', async function () {
+            if (!window.HexUELinks) return;
+            var status = await window.HexUELinks.refreshUEStatus();
+            if (status && status.connected) {
+                showToast('Connected to ' + (status.projectName || 'Unreal Engine'), 'success', 2000);
+            } else {
+                showToast('Unreal Engine Editor not detected', 'info', 2500);
+            }
+        });
+
         document.getElementById('doc-title').addEventListener('input', onTitleChange);
         document.getElementById('doc-title').addEventListener('keydown', function (e) {
             if (e.key === 'Enter') { e.preventDefault(); if (editor) editor.commands.focus(); }
@@ -800,18 +1321,16 @@
             btn.addEventListener('click', onContextAction);
         });
 
-        // Right-click on sidebar empty space → create at root level
         var pageTreeEl = document.getElementById('page-tree');
         if (pageTreeEl) {
             pageTreeEl.addEventListener('contextmenu', function (e) {
-                // Only fire if clicking the sidebar background, not a tree item
                 if (e.target.closest('.tree-item')) return;
                 e.preventDefault();
                 showContextMenu(e, null);
             });
         }
 
-        // Capture phase Ctrl+S for save (prevent browser default)
+        // Capture phase Ctrl+S for save
         document.addEventListener('keydown', function (e) {
             if ((e.ctrlKey || e.metaKey) && e.key === 's') {
                 e.preventDefault();
@@ -823,7 +1342,9 @@
         document.getElementById('btn-back-ws').addEventListener('click', async function () {
             if (currentDocId) await saveNow();
             currentDocId = null;
-            var workspaces = await window.go.main.App.GetWorkspaces();
+            activeWorkspace = null;
+            stopRemoteUpdatePolling();
+            var workspaces = await window.HexAPI.call('GetWorkspaces');
             showWorkspacesView(workspaces);
         });
 
@@ -838,15 +1359,16 @@
         document.getElementById('btn-history').addEventListener('click', openVersionHistory);
     }
 
-    // === Sync & Publish ===
+    // === Sync, Publish & Conflict Resolution ===
     async function triggerSync() {
         var syncBtn = document.getElementById('btn-sync');
         var statusEl = document.getElementById('sync-status-text');
         syncBtn.classList.add('syncing');
         statusEl.textContent = 'Refreshing...';
         try {
-            await window.go.main.App.TriggerSync();
+            await window.HexAPI.call('TriggerSync');
             statusEl.textContent = 'Up to date';
+            updateRemoteUpdatesBadge(0, []);
             showToast('Refreshed from Drive', 'success');
             await loadTree();
         } catch (e) {
@@ -864,16 +1386,89 @@
         btn.disabled = true;
         btn.textContent = 'Publishing...';
         try {
-            var doc = await window.go.main.App.PublishDocument(currentDocId);
+            await window.HexAPI.call('PublishDocument', currentDocId);
             showToast('Published to Drive', 'success');
             btn.style.display = 'none';
             await loadTree();
         } catch (e) {
-            showToast('Publish failed: ' + (e.message || e), 'error');
+            if (e && e.conflict) {
+                openConflictModal(currentDocId, e.conflict);
+            } else {
+                showToast('Publish failed: ' + (e.message || e), 'error');
+            }
         } finally {
             btn.disabled = false;
-            btn.textContent = 'Publish';
+            if (btn.style.display !== 'none') {
+                btn.textContent = 'Publish Changes';
+            } else {
+                btn.textContent = 'Publish';
+            }
         }
+    }
+
+    function openConflictModal(docId, conflict) {
+        pendingConflict = { docId: docId, conflict: conflict };
+        var modal = document.getElementById('conflict-modal');
+        var metaEl = document.getElementById('conflict-meta');
+        var localEl = document.getElementById('conflict-local-content');
+        var remoteEl = document.getElementById('conflict-remote-content');
+
+        var who = conflict.lastModifyingUser || 'A collaborator';
+        var when = conflict.remoteModifiedAt ? new Date(conflict.remoteModifiedAt).toLocaleString() : 'recently';
+        metaEl.textContent = who + ' updated this page on Google Drive (' + when + ') after your last sync. Choose how to resolve:';
+
+        localEl.textContent = editor ? editor.storage.markdown.getMarkdown() : lastKnownContent;
+        remoteEl.textContent = conflict.remoteContent != null ? conflict.remoteContent : '(Unable to load remote preview)';
+
+        modal.classList.remove('hidden');
+    }
+
+    function bindConflictModalEvents() {
+        var modal = document.getElementById('conflict-modal');
+        function closeConflictModal() {
+            modal.classList.add('hidden');
+            pendingConflict = null;
+        }
+
+        document.getElementById('btn-close-conflict').addEventListener('click', closeConflictModal);
+        document.getElementById('btn-conflict-cancel').addEventListener('click', closeConflictModal);
+
+        document.getElementById('btn-conflict-overwrite').addEventListener('click', async function () {
+            if (!pendingConflict) return;
+            var docId = pendingConflict.docId;
+            var btn = this;
+            btn.disabled = true;
+            try {
+                await window.HexAPI.call('ForcePublishDocument', docId);
+                closeConflictModal();
+                var pubBtn = document.getElementById('btn-publish');
+                if (pubBtn) pubBtn.style.display = 'none';
+                showToast('Overwrote Google Drive with your local draft', 'success');
+                await loadTree();
+            } catch (e) {
+                showToast('Force publish failed: ' + (e.message || e), 'error');
+            } finally {
+                btn.disabled = false;
+            }
+        });
+
+        document.getElementById('btn-conflict-pull').addEventListener('click', async function () {
+            if (!pendingConflict) return;
+            var docId = pendingConflict.docId;
+            var btn = this;
+            btn.disabled = true;
+            try {
+                var updated = await window.HexAPI.call('DiscardDraftAndPull', docId);
+                closeConflictModal();
+                applyDocumentToEditorAtomically(updated);
+                showToast('Replaced local draft with Google Drive version', 'info');
+                await loadTree();
+            } catch (e) {
+                showToast('Failed to pull remote version: ' + (e.message || e), 'error');
+            } finally {
+                btn.disabled = false;
+            }
+        });
     }
 
     // === Sharing Modal ===
@@ -887,7 +1482,7 @@
             var role = document.getElementById('share-role').value;
             if (!email || !activeWorkspace) return;
             try {
-                await window.go.main.App.ShareWorkspace(activeWorkspace.id, email, role);
+                await window.HexAPI.call('ShareWorkspace', activeWorkspace.id, email, role);
                 document.getElementById('share-email').value = '';
                 showToast('Invitation sent to ' + email, 'success');
                 loadMembers();
@@ -901,7 +1496,7 @@
         if (!activeWorkspace) return;
         var listEl = document.getElementById('member-list');
         try {
-            var members = await window.go.main.App.GetWorkspaceMembers(activeWorkspace.id);
+            var members = await window.HexAPI.call('GetWorkspaceMembers', activeWorkspace.id);
             if (!members || members.length === 0) {
                 listEl.innerHTML = '<p class="member-empty">No collaborators yet.</p>';
                 return;
@@ -911,14 +1506,14 @@
                     '<div><strong>' + escapeHtml(m.displayName || m.email) + '</strong>' +
                     (m.displayName ? '<br><span class="text-muted">' + escapeHtml(m.email) + '</span>' : '') +
                     '</div>' +
-                    '<span class="member-role">' + m.role + '</span>' +
+                    '<span class="member-role">' + escapeHtml(m.role) + '</span>' +
                     (m.role !== 'owner' ? '<button class="btn-icon btn-danger member-remove" data-email="' + escapeHtml(m.email) + '">&times;</button>' : '') +
                     '</div>';
             }).join('');
 
             listEl.querySelectorAll('.member-remove').forEach(function (btn) {
                 btn.addEventListener('click', async function () {
-                    await window.go.main.App.RemoveWorkspaceMember(activeWorkspace.id, btn.dataset.email);
+                    await window.HexAPI.call('RemoveWorkspaceMember', activeWorkspace.id, btn.dataset.email);
                     loadMembers();
                 });
             });
@@ -942,7 +1537,7 @@
         selectedRevisionId = null;
 
         try {
-            var revisions = await window.go.main.App.GetVersionHistory(currentDocId);
+            var revisions = await window.HexAPI.call('GetVersionHistory', currentDocId);
             if (!revisions || revisions.length === 0) {
                 listEl.innerHTML = '<p class="history-empty">No version history available. Sync to Drive first to enable version tracking.</p>';
                 return;
@@ -951,8 +1546,8 @@
                 var date = new Date(r.modifiedTime).toLocaleString();
                 var user = r.lastModifyingUser || 'Unknown';
                 var sizeKB = Math.round((r.size || 0) / 1024);
-                return '<button class="history-item" data-rev="' + r.revisionId + '">' +
-                    '<span class="history-item-date">' + date + '</span>' +
+                return '<button class="history-item" data-rev="' + escapeHtml(r.revisionId) + '">' +
+                    '<span class="history-item-date">' + escapeHtml(date) + '</span>' +
                     '<span class="history-item-user">' + escapeHtml(user) + '</span>' +
                     '<span class="history-item-size">' + sizeKB + ' KB</span>' +
                     '</button>';
@@ -967,7 +1562,7 @@
                     document.getElementById('history-preview-date').textContent = btn.querySelector('.history-item-date').textContent;
                     document.getElementById('history-preview-content').textContent = 'Loading...';
                     try {
-                        var content = await window.go.main.App.PreviewRevision(currentDocId, selectedRevisionId);
+                        var content = await window.HexAPI.call('PreviewRevision', currentDocId, selectedRevisionId);
                         document.getElementById('history-preview-content').textContent = content;
                     } catch (e) {
                         document.getElementById('history-preview-content').textContent = 'Error loading revision: ' + (e.message || e);
@@ -986,17 +1581,13 @@
 
         document.getElementById('btn-restore-version').addEventListener('click', async function () {
             if (!currentDocId || !selectedRevisionId) return;
-            if (!confirm('Restore this version? Your current content will be replaced.')) return;
+            var ok = await showConfirmModal('Restore Version', 'Restore this version? Your current content will be replaced.', 'Restore', false);
+            if (!ok) return;
             try {
-                var doc = await window.go.main.App.RestoreVersion(currentDocId, selectedRevisionId);
-                // RestoreVersion already saved this to the DB — record it so auto-save doesn't re-save it
-                lastKnownContent = doc.content || '';
-                lastKnownTitle = doc.title || '';
-                editor.commands.setContent(lastKnownContent);
-                document.getElementById('doc-title').value = doc.title;
+                var doc = await window.HexAPI.call('RestoreVersion', currentDocId, selectedRevisionId);
+                applyDocumentToEditorAtomically(doc);
                 document.getElementById('history-modal').classList.add('hidden');
                 showToast('Version restored', 'success');
-                setSaveStatus('Saved');
             } catch (e) {
                 showToast('Error restoring version: ' + (e.message || e), 'error');
             }
@@ -1007,9 +1598,9 @@
     function bindSettingsEvents() {
         document.getElementById('btn-settings').addEventListener('click', async function () {
             try {
-                var s = await window.go.main.App.GetSettings();
-                document.getElementById('setting-theme').value = s.theme || 'system';
-                document.getElementById('setting-autosave').value = s.autoSaveDelaySecs || 2;
+                var s = await window.HexAPI.call('GetSettings');
+                document.getElementById('setting-theme').value = (s && s.theme) || 'system';
+                document.getElementById('setting-autosave').value = (s && s.autoSaveDelaySecs) || 2;
                 document.getElementById('settings-modal').classList.remove('hidden');
             } catch (e) {
                 showToast('Error loading settings', 'error');
@@ -1022,9 +1613,9 @@
 
         document.getElementById('btn-save-settings').addEventListener('click', async function () {
             var theme = document.getElementById('setting-theme').value;
-            var autosave = parseInt(document.getElementById('setting-autosave').value) || 2;
+            var autosave = parseInt(document.getElementById('setting-autosave').value, 10) || 2;
             try {
-                await window.go.main.App.UpdateSettings(0, theme, autosave);
+                await window.HexAPI.call('UpdateSettings', 0, theme, autosave);
                 applyTheme(theme);
                 autoSaveDelay = autosave * 1000;
                 document.getElementById('settings-modal').classList.add('hidden');
@@ -1036,10 +1627,21 @@
 
         document.getElementById('btn-export-workspace').addEventListener('click', async function () {
             try {
-                var path = await window.go.main.App.ExportWorkspace();
-                showToast('Exported to: ' + path, 'success', 6000);
+                var path = '';
+                if (window.HexUE && window.HexUE.isDirectBridge()) {
+                    var picked = await window.HexUE.pickExportDirectory();
+                    if (!picked || picked.cancelled || !picked.path) return;
+                    path = await window.HexAPI.call('ExportWorkspaceToDir', picked.path);
+                } else if (window.HexAPI.mode() === 'wails') {
+                    path = await window.HexAPI.call('ExportWorkspace');
+                } else {
+                    var dest = await showInputModal('Export Workspace', '', 'Destination folder path (e.g. C:\\Exports)');
+                    if (!dest || !dest.trim()) return;
+                    path = await window.HexAPI.call('ExportWorkspaceToDir', dest.trim());
+                }
+                if (path) showToast('Exported to: ' + path, 'success', 6000);
             } catch (e) {
-                if (e.message && e.message.indexOf('no folder selected') >= 0) return; // user cancelled
+                if (e.message && e.message.indexOf('no folder selected') >= 0) return;
                 showToast('Export failed: ' + (e.message || e), 'error');
             }
         });
@@ -1049,7 +1651,7 @@
 
     async function loadTree() {
         try {
-            tree = await window.go.main.App.GetDocumentTree();
+            tree = await window.HexAPI.call('GetDocumentTree');
             if (!tree) tree = [];
             renderTree();
             updateEmptyState();
@@ -1063,7 +1665,6 @@
         pageTree.innerHTML = '';
         if (!tree || tree.length === 0) return;
         tree.forEach(function (node) {
-            // Hide the "assets" folder — it's an internal folder for image storage
             if (node.document.isFolder && node.document.title.toLowerCase() === 'assets') return;
             pageTree.appendChild(renderNode(node, 0));
         });
@@ -1073,7 +1674,7 @@
         var doc = node.document;
         var el = document.createElement('div');
         el.className = 'tree-item' + (doc.id === currentDocId ? ' selected' : '');
-        el.style.paddingLeft = (12 + depth * 20) + 'px';
+        el.style.paddingLeft = (12 + depth * 18) + 'px';
 
         var isExpanded = expandedFolders.has(doc.id);
         var hasChildren = node.children && node.children.length > 0;
@@ -1122,6 +1723,57 @@
         renderTree();
     }
 
+    function expandAncestors(nodes, targetId) {
+        for (var i = 0; i < (nodes || []).length; i++) {
+            var n = nodes[i];
+            if (n.document.id === targetId) return true;
+            if (n.children && expandAncestors(n.children, targetId)) {
+                expandedFolders.add(n.document.id);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    async function openDocumentByRef(ref) {
+        if (!ref) return;
+        try {
+            if (!activeWorkspace) {
+                var ws = null;
+                try { ws = await window.HexAPI.call('GetActiveWorkspace'); } catch (e) { /* ignore */ }
+                if (!ws) {
+                    var list = await window.HexAPI.call('GetWorkspaces');
+                    ws = list && list.length ? list[0] : null;
+                }
+                if (ws && ws.id) {
+                    await openWorkspace(ws.id);
+                } else {
+                    showToast('Open a workspace first to view this page', 'warning');
+                    return;
+                }
+            }
+
+            var targetId = ref.docId || '';
+            if (!targetId && (ref.driveFileId || ref.path)) {
+                var resolved = await window.HexAPI.call('ResolveDocument', ref.driveFileId || '', ref.path || '');
+                if (resolved && resolved.id) targetId = resolved.id;
+            }
+            if (!targetId) {
+                showToast('Could not locate linked HexNote page', 'warning');
+                return;
+            }
+
+            if (!findTreeNode(tree, targetId)) {
+                await loadTree();
+            }
+            expandAncestors(tree, targetId);
+            renderTree();
+            await selectDocument(targetId);
+        } catch (e) {
+            showToast('Failed to open linked page: ' + (e.message || e), 'error');
+        }
+    }
+
     function updateEmptyState() {
         var has = tree && tree.length > 0;
         document.getElementById('empty-state').classList.toggle('hidden', has || !!currentDocId);
@@ -1129,39 +1781,35 @@
     }
 
     async function selectDocument(id) {
-        if (currentDocId === id) return;
+        if (currentDocId === id) {
+            if (isNarrowDrawerMode()) setSidebarDrawerOpen(false);
+            return;
+        }
         if (currentDocId) await saveNow();
         currentDocId = id;
+        hideDocUpdateBanner();
         try {
-            var doc = await window.go.main.App.GetDocument(id);
-            document.getElementById('doc-title').value = doc.title;
-            lastKnownTitle = doc.title || '';
-            lastKnownContent = doc.content || '';
-            editor.commands.setContent(lastKnownContent);
+            var doc = await window.HexAPI.call('GetDocument', id);
             document.getElementById('editor-container').classList.remove('hidden');
             document.getElementById('empty-state').classList.add('hidden');
-            window.__hexnoteHasUnsaved = false;
-            clearTimeout(saveTimeout);
-            setSaveStatus('Saved');
-            // Show publish button for draft documents
-            var publishBtn = document.getElementById('btn-publish');
-            if (doc.status === 'draft') {
-                publishBtn.style.display = '';
-                publishBtn.textContent = doc.driveFileId ? 'Publish Changes' : 'Publish';
-            } else {
-                publishBtn.style.display = 'none';
-            }
+            applyDocumentToEditorAtomically(doc);
             renderTree();
-        } catch (e) { console.error('selectDocument error:', e); }
+            if (isNarrowDrawerMode()) setSidebarDrawerOpen(false);
+        } catch (e) {
+            console.error('selectDocument error:', e);
+        }
     }
 
     async function createDocument(parentID, isFolder) {
         var title = isFolder ? 'New Folder' : 'New Page';
         try {
-            var doc = await window.go.main.App.CreateDocument(title, parentID, isFolder);
+            var doc = await window.HexAPI.call('CreateDocument', title, parentID, isFolder);
             if (parentID) expandedFolders.add(parentID);
             await loadTree();
-            if (!isFolder) { await selectDocument(doc.id); document.getElementById('doc-title').select(); }
+            if (!isFolder) {
+                await selectDocument(doc.id);
+                document.getElementById('doc-title').select();
+            }
         } catch (e) {
             console.error('createDocument error:', e);
             showToast('Error creating document', 'error');
@@ -1182,9 +1830,6 @@
         return (node.children || []).some(subtreeHasPublished);
     }
 
-    // The warning must match what the backend does: anything published goes to the
-    // Drive trash (recoverable, gone for collaborators); never-published drafts are
-    // deleted outright.
     function deleteWarning(node) {
         var doc = node.document;
         var name = '"' + (doc.title || 'Untitled') + '"';
@@ -1202,15 +1847,12 @@
     async function deleteDoc(id) {
         var node = findTreeNode(tree, id);
         if (!node) return;
-        if (!confirm(deleteWarning(node))) return;
+        var ok = await showConfirmModal('Delete', deleteWarning(node), 'Delete', true);
+        if (!ok) return;
         try {
-            await window.go.main.App.DeleteDocument(id);
-            // The open page may be the deleted item or inside a deleted folder
+            await window.HexAPI.call('DeleteDocument', id);
             if (currentDocId && (currentDocId === id || findTreeNode(node.children, currentDocId))) {
-                currentDocId = null;
-                window.__hexnoteHasUnsaved = false;
-                clearTimeout(saveTimeout);
-                document.getElementById('editor-container').classList.add('hidden');
+                closeCurrentEditor();
             }
             await loadTree();
             updateEmptyState();
@@ -1227,34 +1869,36 @@
     }
 
     function onEditorChange() {
-        if (!currentDocId) return;
+        if (!currentDocId || isApplyingExternalUpdate) return;
         window.__hexnoteHasUnsaved = true;
         setSaveStatus('Unsaved');
-        // Show publish button immediately on first edit — don't wait for save
         var publishBtn = document.getElementById('btn-publish');
         if (publishBtn && publishBtn.style.display === 'none') {
             publishBtn.style.display = '';
             publishBtn.textContent = 'Publish Changes';
         }
         clearTimeout(saveTimeout);
-        saveTimeout = setTimeout(saveNow, autoSaveDelay);
+        // Pause auto-save while an external/Drive update banner is awaiting user choice
+        if (!pendingExternalUpdate) {
+            saveTimeout = setTimeout(saveNow, autoSaveDelay);
+        }
     }
 
     function onTitleChange() {
-        if (!currentDocId) return;
+        if (!currentDocId || isApplyingExternalUpdate) return;
         window.__hexnoteHasUnsaved = true;
         setSaveStatus('Unsaved');
         clearTimeout(saveTimeout);
-        saveTimeout = setTimeout(saveNow, autoSaveDelay);
+        if (!pendingExternalUpdate) {
+            saveTimeout = setTimeout(saveNow, autoSaveDelay);
+        }
     }
 
     async function saveNow() {
-        if (!currentDocId) return;
+        if (!currentDocId || !editor) return;
         clearTimeout(saveTimeout);
         var title = document.getElementById('doc-title').value.trim() || 'Untitled';
         var content = editor.storage.markdown.getMarkdown();
-        // Skip the save if neither title nor content changed from what we loaded/last saved.
-        // This prevents auto-save from re-dirtying a document that was just updated by sync.
         if (content.trim() === lastKnownContent.trim() && title === lastKnownTitle) {
             window.__hexnoteHasUnsaved = false;
             setSaveStatus('Saved');
@@ -1262,23 +1906,22 @@
         }
         setSaveStatus('Saving...');
         try {
-            var doc = await window.go.main.App.UpdateDocument(currentDocId, title, content);
+            var doc = await window.HexAPI.call('UpdateDocument', currentDocId, title, content);
             lastKnownContent = content;
             lastKnownTitle = title;
             window.__hexnoteHasUnsaved = false;
             setSaveStatus('Saved');
-            // Editing sets status to 'draft' — show the Publish button
-            var publishBtn = document.getElementById('btn-publish');
-            if (doc && doc.status === 'draft') {
-                publishBtn.style.display = '';
-                publishBtn.textContent = doc.driveFileId ? 'Publish Changes' : 'Publish';
-            }
+            updatePublishButtonForDoc(doc);
             await loadTree();
-        } catch (e) { console.error('save error:', e); setSaveStatus('Error'); }
+        } catch (e) {
+            console.error('save error:', e);
+            setSaveStatus('Error');
+        }
     }
 
     function setSaveStatus(text) {
         var el = document.getElementById('save-status');
+        if (!el) return;
         el.textContent = text;
         var cls = 'save-status';
         if (text === 'Saved') cls += ' saved';
@@ -1293,12 +1936,11 @@
         var resultsEl = document.getElementById('search-results');
         if (!query) { resultsEl.classList.add('hidden'); return; }
         try {
-            var results = await window.go.main.App.SearchDocuments(query);
+            var results = await window.HexAPI.call('SearchDocuments', query);
             if (!results || results.length === 0) {
                 resultsEl.innerHTML = '<div class="search-empty">No results</div>';
             } else {
                 resultsEl.innerHTML = results.map(function (r) {
-                    // Snippet is pre-sanitized by backend (only <mark> tags allowed)
                     return '<button class="search-result-item" data-id="' + escapeHtml(r.id) + '"><span class="search-result-title">' + escapeHtml(r.title) + '</span><span class="search-result-snippet">' + r.snippet + '</span></button>';
                 }).join('');
                 resultsEl.querySelectorAll('.search-result-item').forEach(function (item) {
@@ -1322,47 +1964,45 @@
         menu.classList.remove('hidden');
 
         var isRoot = !doc;
-        var isFolder = doc && doc.isFolder;
-
-        // New Page/Folder: always visible — creates inside folder, or as sibling for files
         menu.querySelector('[data-action="new-page"]').style.display = '';
         menu.querySelector('[data-action="new-folder"]').style.display = '';
-        // Rename/Delete: only show on actual items, not root
         menu.querySelector('[data-action="rename"]').style.display = isRoot ? 'none' : '';
         menu.querySelector('[data-action="delete"]').style.display = isRoot ? 'none' : '';
-        // Hide the separator if only showing new-page/new-folder
         menu.querySelector('hr').style.display = isRoot ? 'none' : '';
     }
 
     async function onContextAction(e) {
         var action = e.target.dataset.action;
         document.getElementById('context-menu').classList.add('hidden');
-        // Determine where to create: inside a folder, as sibling of a file, or at root
+        var target = contextTarget;
+        contextTarget = null;
+
         var newParentId = '';
-        if (contextTarget) {
-            newParentId = contextTarget.isFolder ? contextTarget.id : (contextTarget.parentId || '');
+        if (target) {
+            newParentId = target.isFolder ? target.id : (target.parentId || '');
         }
         switch (action) {
             case 'new-page': await createDocument(newParentId, false); break;
             case 'new-folder': await createDocument(newParentId, true); break;
             case 'rename':
-                if (!contextTarget) break;
-                var newTitle = prompt('Rename:', contextTarget.title);
+                if (!target) break;
+                var newTitle = await showInputModal('Rename', target.title, 'Title');
                 if (newTitle && newTitle.trim()) {
-                    await window.go.main.App.UpdateDocument(contextTarget.id, newTitle.trim(), contextTarget.content || '');
-                    if (currentDocId === contextTarget.id) {
+                    await window.HexAPI.call('UpdateDocument', target.id, newTitle.trim(), target.content || '');
+                    if (currentDocId === target.id) {
+                        isApplyingExternalUpdate = true;
                         document.getElementById('doc-title').value = newTitle.trim();
                         lastKnownTitle = newTitle.trim();
+                        isApplyingExternalUpdate = false;
                     }
                     await loadTree();
                 }
                 break;
             case 'delete':
-                if (!contextTarget) break;
-                await deleteDoc(contextTarget.id);
+                if (!target) break;
+                await deleteDoc(target.id);
                 break;
         }
-        contextTarget = null;
     }
 
     // === Global Event Binding ===
@@ -1374,11 +2014,14 @@
         bindOnboardingEvents();
         bindJoinEvents();
         bindEditorEvents();
+        bindBannerEvents();
+        bindConflictModalEvents();
+        bindUEJoinModalEvents();
+        bindPromptModalEvents();
         bindSharingEvents();
         bindHistoryEvents();
         bindSettingsEvents();
 
-        // Unsaved-changes warning — prevent accidental data loss
         window.addEventListener('beforeunload', function (e) {
             if (window.__hexnoteHasUnsaved) {
                 e.preventDefault();
@@ -1389,7 +2032,7 @@
 
     function escapeHtml(str) {
         var d = document.createElement('div');
-        d.textContent = str;
+        d.textContent = str == null ? '' : String(str);
         return d.innerHTML;
     }
 })();

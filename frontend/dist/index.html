@@ -159,19 +159,23 @@
         </div>
     </div>
 
-    <!-- === Editor View (Phase 1 UI, now with workspace header) === -->
+    <!-- === Editor View === -->
     <div id="view-editor" class="view hidden">
         <div id="app-layout" class="app-layout">
+            <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
+
             <!-- Sidebar -->
             <aside id="sidebar">
                 <div class="sidebar-header">
                     <div class="sidebar-title-row">
                         <button id="btn-back-ws" class="btn-back" title="Back to Workspaces">&larr;</button>
                         <h1 class="app-title" id="workspace-title">Workspace</h1>
+                        <button id="btn-close-sidebar" class="btn-icon btn-close-sidebar" title="Hide Sidebar">&times;</button>
                     </div>
                     <div class="sidebar-actions">
-                        <button id="btn-sync" class="btn-icon" title="Sync with Drive">
+                        <button id="btn-sync" class="btn-icon btn-sync-wrap" title="Sync with Drive">
                             <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2 8a6 6 0 0110.89-3.48M14 8a6 6 0 01-10.89 3.48" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="M14 2v4h-4M2 14v-4h4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                            <span id="sync-remote-badge" class="sync-remote-badge hidden"></span>
                         </button>
                         <button id="btn-share" class="btn-icon" title="Share Workspace">
                             <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="4" cy="8" r="2" stroke="currentColor" stroke-width="1.5"/><circle cx="12" cy="4" r="2" stroke="currentColor" stroke-width="1.5"/><circle cx="12" cy="12" r="2" stroke="currentColor" stroke-width="1.5"/><path d="M6 7l4-2M6 9l4 2" stroke="currentColor" stroke-width="1.5"/></svg>
@@ -203,6 +207,9 @@
             <!-- Main content -->
             <main id="main-content">
                 <div id="empty-state" class="empty-state">
+                    <button id="btn-toggle-sidebar-empty" class="btn-icon btn-sidebar-toggle empty-sidebar-toggle" title="Toggle Pages Sidebar">
+                        <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2 4h12M2 8h12M2 12h12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+                    </button>
                     <div class="empty-state-icon">
                         <svg width="64" height="64" viewBox="0 0 64 64" fill="none"><rect x="12" y="8" width="40" height="48" rx="4" stroke="currentColor" stroke-width="2"/><path d="M22 22h20M22 30h20M22 38h12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
                     </div>
@@ -213,8 +220,15 @@
 
                 <div id="editor-container" class="editor-container hidden">
                     <div class="editor-header">
+                        <button id="btn-toggle-sidebar" class="btn-icon btn-sidebar-toggle" title="Toggle Pages Sidebar">
+                            <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2 4h12M2 8h12M2 12h12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+                        </button>
                         <input type="text" id="doc-title" class="doc-title" placeholder="Untitled">
                         <div class="editor-meta">
+                            <button type="button" id="ue-status-badge" class="ue-status-badge" title="Unreal Engine connection status (click to refresh)">
+                                <span id="ue-status-dot" class="ue-status-dot"></span>
+                                <span id="ue-status-text">UE Offline</span>
+                            </button>
                             <span id="save-status" class="save-status">Saved</span>
                             <button id="btn-publish" class="btn-primary btn-small" title="Publish to Drive" style="display:none;">Publish</button>
                             <button id="btn-history" class="btn-icon" title="Version History">
@@ -223,6 +237,13 @@
                             <button id="btn-delete-doc" class="btn-icon btn-danger" title="Delete">
                                 <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M3 4h10M6 4V3h4v1M5 4v8.5a.5.5 0 00.5.5h5a.5.5 0 00.5-.5V4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
                             </button>
+                        </div>
+                    </div>
+                    <div id="doc-update-banner" class="doc-update-banner hidden">
+                        <span id="doc-update-banner-text" class="doc-update-banner-text"></span>
+                        <div class="doc-update-banner-actions">
+                            <button type="button" id="btn-banner-apply" class="btn-primary btn-small">Reload</button>
+                            <button type="button" id="btn-banner-keep" class="btn-secondary btn-small">Keep Mine</button>
                         </div>
                     </div>
                     <div id="editor"></div>
@@ -286,6 +307,7 @@
                         <option value="system">System Default</option>
                         <option value="light">Light</option>
                         <option value="dark">Dark</option>
+                        <option value="ue-slate">UE Slate Dark</option>
                     </select>
                 </div>
                 <div class="settings-group">
@@ -301,6 +323,69 @@
                 <div class="settings-actions">
                     <button id="btn-save-settings" class="btn-primary">Save Settings</button>
                 </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- === Pre-Publish Drive Conflict Modal === -->
+    <div id="conflict-modal" class="modal-overlay hidden">
+        <div class="modal-content modal-wide conflict-modal-content">
+            <div class="modal-header">
+                <h3>Drive Publish Conflict</h3>
+                <button id="btn-close-conflict" class="btn-icon">&times;</button>
+            </div>
+            <p id="conflict-meta" class="conflict-meta"></p>
+            <div class="conflict-compare">
+                <div class="conflict-pane">
+                    <div class="conflict-pane-header">Your Local Draft</div>
+                    <pre id="conflict-local-content" class="conflict-pane-body"></pre>
+                </div>
+                <div class="conflict-pane">
+                    <div class="conflict-pane-header">Google Drive Version</div>
+                    <pre id="conflict-remote-content" class="conflict-pane-body"></pre>
+                </div>
+            </div>
+            <div class="conflict-actions">
+                <button id="btn-conflict-cancel" class="btn-secondary">Cancel</button>
+                <button id="btn-conflict-pull" class="btn-secondary">Pull Theirs &amp; Discard Mine</button>
+                <button id="btn-conflict-overwrite" class="btn-danger">Overwrite Drive</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- === 1-Click UE Workspace Join Modal === -->
+    <div id="ue-join-modal" class="modal-overlay hidden">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h3>Join Project Workspace</h3>
+                <button id="btn-close-ue-join" class="btn-icon">&times;</button>
+            </div>
+            <p id="ue-join-folder-desc" class="setup-desc"></p>
+            <div class="settings-form">
+                <div class="settings-group">
+                    <label for="ue-join-ws-name">Workspace Name</label>
+                    <input type="text" id="ue-join-ws-name" class="input-text" placeholder="Workspace name" autocomplete="off">
+                </div>
+                <div class="settings-actions modal-actions-row">
+                    <button id="btn-ue-join-other" class="btn-secondary">Choose Another</button>
+                    <button id="btn-ue-join-confirm" class="btn-primary">Join Workspace</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- === CEF-Safe Prompt / Confirm Modal === -->
+    <div id="hex-prompt-modal" class="modal-overlay hidden">
+        <div class="modal-content modal-compact">
+            <div class="modal-header">
+                <h3 id="hex-prompt-title">Confirm</h3>
+                <button id="btn-close-hex-prompt" class="btn-icon">&times;</button>
+            </div>
+            <p id="hex-prompt-message" class="hex-prompt-message hidden"></p>
+            <input type="text" id="hex-prompt-input" class="input-text hidden" autocomplete="off">
+            <div class="settings-actions modal-actions-row">
+                <button id="btn-hex-prompt-cancel" class="btn-secondary">Cancel</button>
+                <button id="btn-hex-prompt-ok" class="btn-primary">OK</button>
             </div>
         </div>
     </div>
@@ -328,7 +413,9 @@
     <div id="toast-container" class="toast-container"></div>
 
     <script src="/vendor/tiptap-bundle.js"></script>
+    <script src="/js/api.js"></script>
     <script src="/js/mermaid-block.js"></script>
+    <script src="/js/ue-links.js"></script>
     <script src="/js/app.js"></script>
 </body>
 </html>

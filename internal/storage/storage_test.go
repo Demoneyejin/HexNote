@@ -426,3 +426,50 @@ func TestImageAssetRoundTrip(t *testing.T) {
 		t.Errorf("expected 0 unsynced after setting drive ID, got %d", len(unsynced))
 	}
 }
+
+func TestDraftStatusPersistsAcrossDatabaseRestart(t *testing.T) {
+	dir := t.TempDir()
+
+	db1, err := NewDatabase(dir)
+	if err != nil {
+		t.Fatalf("NewDatabase (1): %v", err)
+	}
+	ws, err := db1.CreateWorkspace("Game Wiki", "drive-folder-1")
+	if err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	doc, err := db1.CreateDocument("Combat", "", ws.ID, false)
+	if err != nil {
+		t.Fatalf("CreateDocument: %v", err)
+	}
+	_ = db1.SetDriveFileID(doc.ID, "drv-file-123")
+	_ = db1.SetDocumentStatus(doc.ID, "published")
+	_ = db1.ClearDirty(doc.ID)
+
+	// Local/AI edit reverts published doc back to draft
+	if _, err := db1.UpdateDocument(doc.ID, "Combat", "Unpublished local edit"); err != nil {
+		t.Fatalf("UpdateDocument: %v", err)
+	}
+	_ = db1.Close()
+
+	// Reopen database (simulating daemon/app restart)
+	db2, err := NewDatabase(dir)
+	if err != nil {
+		t.Fatalf("NewDatabase (2): %v", err)
+	}
+	defer db2.Close()
+
+	reloaded, err := db2.GetDocument(doc.ID)
+	if err != nil {
+		t.Fatalf("GetDocument after restart: %v", err)
+	}
+	if reloaded.Status != "draft" {
+		t.Errorf("Status after restart = %q, want %q", reloaded.Status, "draft")
+	}
+	if !reloaded.IsDirty {
+		t.Error("expected IsDirty=true after restart")
+	}
+	if reloaded.Content != "Unpublished local edit" {
+		t.Errorf("Content = %q, want %q", reloaded.Content, "Unpublished local edit")
+	}
+}

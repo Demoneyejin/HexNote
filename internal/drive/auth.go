@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pkg/browser"
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
@@ -27,6 +28,7 @@ type AuthManager struct {
 	config     *oauth2.Config
 	token      *oauth2.Token
 	wailsCtx   context.Context
+	onEvent    func(event string, data any)
 }
 
 // credentialsJSON is the expected format of the user-provided credentials file
@@ -44,6 +46,21 @@ func NewAuthManager(appDataDir string) *AuthManager {
 
 func (am *AuthManager) SetWailsContext(ctx context.Context) {
 	am.wailsCtx = ctx
+}
+
+// SetEventEmitter sets a host-agnostic event emitter (used by EventBus for Wails + WebSocket).
+func (am *AuthManager) SetEventEmitter(fn func(event string, data any)) {
+	am.onEvent = fn
+}
+
+func (am *AuthManager) emitEvent(event string, data any) {
+	if am.onEvent != nil {
+		am.onEvent(event, data)
+		return
+	}
+	if am.wailsCtx != nil {
+		wailsRuntime.EventsEmit(am.wailsCtx, event, data)
+	}
 }
 
 // LoadCredentials loads the user-provided OAuth2 credentials from disk.
@@ -182,6 +199,11 @@ func (am *AuthManager) StartOAuthFlow() error {
 	)
 	if am.wailsCtx != nil {
 		wailsRuntime.BrowserOpenURL(am.wailsCtx, authURL)
+	} else {
+		if openErr := browser.OpenURL(authURL); openErr != nil {
+			server.Close()
+			return fmt.Errorf("open browser for OAuth: %w", openErr)
+		}
 	}
 
 	// Wait for the callback (with 5-minute timeout to prevent hanging)
@@ -193,24 +215,16 @@ func (am *AuthManager) StartOAuthFlow() error {
 				oauth2.SetAuthURLParam("code_verifier", codeVerifier),
 			)
 			if err != nil {
-				if am.wailsCtx != nil {
-					wailsRuntime.EventsEmit(am.wailsCtx, "auth:error", err.Error())
-				}
+				am.emitEvent("auth:error", err.Error())
 			} else {
 				am.token = token
 				am.saveToken()
-				if am.wailsCtx != nil {
-					wailsRuntime.EventsEmit(am.wailsCtx, "auth:complete", "")
-				}
+				am.emitEvent("auth:complete", "")
 			}
 		case err := <-errCh:
-			if am.wailsCtx != nil {
-				wailsRuntime.EventsEmit(am.wailsCtx, "auth:error", err.Error())
-			}
+			am.emitEvent("auth:error", err.Error())
 		case <-time.After(5 * time.Minute):
-			if am.wailsCtx != nil {
-				wailsRuntime.EventsEmit(am.wailsCtx, "auth:error", "authentication timed out — please try again")
-			}
+			am.emitEvent("auth:error", "authentication timed out — please try again")
 		}
 		server.Close()
 	}()

@@ -3,7 +3,10 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,50 +16,146 @@ import (
 	"hexnote/internal/drive"
 	"hexnote/internal/export"
 	"hexnote/internal/models"
+	"hexnote/internal/server"
 	"hexnote/internal/storage"
 
+	"github.com/pkg/browser"
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
+	googledrive "google.golang.org/api/drive/v3"
 )
+
+// driveClientAPI is the Drive API surface used by App (*drive.Client implements it).
+type driveClientAPI interface {
+	drive.DriveSyncClient
+	GetUserEmail() (string, error)
+	ListFolders(parentID string) ([]models.DriveFolder, error)
+	CreateFolder(name, parentID string) (*models.DriveFolder, error)
+	SearchSharedFolders(query string) ([]models.DriveFolder, error)
+	GetFolderByID(folderID string) (*models.DriveFolder, error)
+	CreateFile(name, folderID, content string) (string, error)
+	UpdateFile(fileID, name, content string) error
+	UploadBinaryFile(name, folderID string, data []byte) (string, error)
+	EnsureFolder(parentID, name string) (string, error)
+	TrashFile(fileID string) error
+	GetFileMetadata(fileID string) (*models.FileMetadata, error)
+	AddPermission(folderID, email, role string) (*googledrive.Permission, error)
+	ListPermissions(folderID string) ([]*googledrive.Permission, error)
+	RemovePermission(folderID, permissionID string) error
+	ListRevisions(fileID string) ([]models.Revision, error)
+	DownloadRevision(fileID, revisionID string) (string, error)
+}
 
 type App struct {
 	ctx         context.Context
+	isWails     bool
 	db          *storage.Database
 	appDataDir  string
 	authMgr     *drive.AuthManager
-	driveClient *drive.Client
+	driveClient driveClientAPI
 	syncMgr     *drive.SyncManager
+	eventBus    *server.EventBus
+	localServer *server.Server
+	listenPort  int
+	assetsFS    fs.FS
 }
 
 func NewApp() *App {
-	return &App{}
+	return &App{
+		eventBus: server.NewEventBus(),
+	}
 }
 
-func (a *App) startup(ctx context.Context) {
-	a.ctx = ctx
+func (a *App) effectiveAppDataDir() (string, error) {
+	if a.appDataDir != "" {
+		return a.appDataDir, nil
+	}
+	return appDataDir()
+}
 
-	dataDir, err := appDataDir()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to get app data dir: %v\n", err)
-		return
+func (a *App) initCore(ctx context.Context, dataDir string, isWails bool) error {
+	a.ctx = ctx
+	a.isWails = isWails
+	if a.eventBus == nil {
+		a.eventBus = server.NewEventBus()
+	}
+
+	if dataDir == "" {
+		var err error
+		dataDir, err = appDataDir()
+		if err != nil {
+			return fmt.Errorf("get app data dir: %w", err)
+		}
 	}
 
 	db, err := storage.NewDatabase(dataDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to init database: %v\n", err)
-		return
+		return fmt.Errorf("init database: %w", err)
 	}
 	a.db = db
 	a.appDataDir = dataDir
 
+	if isWails && ctx != nil {
+		a.eventBus.SetWailsEmitter(func(event string, data any) {
+			wailsRuntime.EventsEmit(ctx, event, data)
+		})
+	} else {
+		a.eventBus.SetWailsEmitter(nil)
+	}
+
 	// Initialize auth manager
 	a.authMgr = drive.NewAuthManager(dataDir)
-	a.authMgr.SetWailsContext(ctx)
+	a.authMgr.SetEventEmitter(a.eventBus.Emit)
+	if isWails && ctx != nil {
+		a.authMgr.SetWailsContext(ctx)
+	}
 	a.authMgr.LoadCredentials() // no-op if credentials.json missing
 
 	// If we have a valid token, connect to Drive
 	if a.authMgr.HasValidToken() {
 		a.initDriveClient()
 	}
+	return nil
+}
+
+func (a *App) startLocalServer(writeDiscovery bool) error {
+	srv, err := server.New(server.Config{
+		AppDataDir:     a.appDataDir,
+		Port:           a.listenPort,
+		Assets:         a.assetsFS,
+		RPCReceiver:    a,
+		Backend:        a,
+		EventBus:       a.eventBus,
+		WriteDiscovery: writeDiscovery,
+	})
+	if err != nil {
+		return err
+	}
+	if err := srv.Start(); err != nil {
+		return err
+	}
+	a.localServer = srv
+	return nil
+}
+
+func (a *App) startup(ctx context.Context) {
+	if err := a.initCore(ctx, a.appDataDir, true); err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to initialize HexNote: %v\n", err)
+		return
+	}
+	if err := a.startLocalServer(true); err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to start local HTTP+WS server: %v\n", err)
+	}
+}
+
+func (a *App) startupHeadless(ctx context.Context, dataDir string) error {
+	if err := a.initCore(ctx, dataDir, false); err != nil {
+		return err
+	}
+	if err := a.startLocalServer(true); err != nil {
+		a.shutdown(context.Background())
+		return err
+	}
+	return nil
 }
 
 func (a *App) initDriveClient() {
@@ -74,17 +173,126 @@ func (a *App) initDriveClient() {
 }
 
 func (a *App) shutdown(ctx context.Context) {
-	if a.db != nil {
-		a.db.Close()
+	if a.localServer != nil {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = a.localServer.Shutdown(shutCtx)
+		cancel()
+		a.localServer = nil
 	}
+	if a.db != nil {
+		_ = a.db.Close()
+		a.db = nil
+	}
+}
+
+// === Local Server & UE Bridge helpers ===
+
+// GetServerInfo returns the running local HTTP+WS server info (port, token, pid, version).
+func (a *App) GetServerInfo() (*models.ServerInfo, error) {
+	if a.localServer != nil {
+		info := a.localServer.Info()
+		return &info, nil
+	}
+	dataDir, err := a.effectiveAppDataDir()
+	if err != nil {
+		return nil, err
+	}
+	return server.ReadServerInfo(dataDir)
+}
+
+// GetUEInstances returns all live Unreal Engine instances (with bearer tokens stripped).
+func (a *App) GetUEInstances() ([]models.UEInstance, error) {
+	dataDir, err := a.effectiveAppDataDir()
+	if err != nil {
+		return nil, err
+	}
+	live, err := server.ListLiveUEInstances(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]models.UEInstance, len(live))
+	for i, inst := range live {
+		inst.Token = ""
+		out[i] = inst
+	}
+	return out, nil
+}
+
+// UEProxy forwards a GET/POST request to a live Unreal Engine instance and returns the raw JSON string.
+func (a *App) UEProxy(method string, endpoint string, bodyJSON string, projectName string) (string, error) {
+	dataDir, err := a.effectiveAppDataDir()
+	if err != nil {
+		return "", err
+	}
+	inst, err := server.FindUEInstance(dataDir, projectName, a.ActiveWorkspaceDriveFolderID())
+	if err != nil {
+		return "", err
+	}
+	var bodyBytes []byte
+	if strings.TrimSpace(bodyJSON) != "" {
+		bodyBytes = []byte(bodyJSON)
+	}
+	status, respBytes, _, err := server.CallUE(context.Background(), inst, method, endpoint, bodyBytes)
+	if err != nil {
+		return "", err
+	}
+	if status < 200 || status >= 300 {
+		// If UE returned a JSON payload (e.g. {"ok":false,"error":"..."}), preserve it cleanly
+		if len(respBytes) > 0 && json.Valid(respBytes) {
+			return string(respBytes), nil
+		}
+		return "", fmt.Errorf("UE HTTP %d: %s", status, strings.TrimSpace(string(respBytes)))
+	}
+	return string(respBytes), nil
+}
+
+// OpenExternalURL safely opens an http:// or https:// URL in the system browser.
+func (a *App) OpenExternalURL(rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return fmt.Errorf("invalid URL: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("unsupported URL scheme %q: only http and https are allowed", u.Scheme)
+	}
+	if a.isWails && a.ctx != nil {
+		wailsRuntime.BrowserOpenURL(a.ctx, rawURL)
+		return nil
+	}
+	return browser.OpenURL(rawURL)
+}
+
+// ActiveWorkspaceDriveFolderID implements server.Backend.
+func (a *App) ActiveWorkspaceDriveFolderID() string {
+	if a.db == nil {
+		return ""
+	}
+	ws, err := a.db.GetActiveWorkspace()
+	if err != nil || ws == nil {
+		return ""
+	}
+	return ws.DriveFolderID
+}
+
+// DownloadImageForCache implements server.Backend for on-demand Drive image fallback.
+func (a *App) DownloadImageForCache(wsID, filename string) ([]byte, error) {
+	if a.db == nil || a.driveClient == nil {
+		return nil, fmt.Errorf("not signed in")
+	}
+	imgAsset, err := a.db.GetImageAsset(wsID, filename)
+	if err != nil || imgAsset == nil || imgAsset.DriveFileID == "" {
+		return nil, fmt.Errorf("image not found")
+	}
+	return a.driveClient.DownloadBinaryData(imgAsset.DriveFileID)
 }
 
 // === Auth methods ===
 
 func (a *App) GetAuthStatus() (*models.AuthStatus, error) {
 	status := &models.AuthStatus{
-		HasCredentials: a.authMgr.HasCredentials(),
-		IsSignedIn:     a.authMgr.HasValidToken() && a.driveClient != nil,
+		HasCredentials: a.authMgr != nil && a.authMgr.HasCredentials(),
+		IsSignedIn:     a.authMgr != nil && a.authMgr.HasValidToken() && a.driveClient != nil,
 	}
 	if status.IsSignedIn {
 		email, err := a.driveClient.GetUserEmail()
@@ -125,6 +333,10 @@ func (a *App) GetWorkspaces() ([]models.Workspace, error) {
 
 func (a *App) GetActiveWorkspace() (*models.Workspace, error) {
 	return a.db.GetActiveWorkspace()
+}
+
+func (a *App) GetWorkspaceByDriveFolderID(folderID string) (*models.Workspace, error) {
+	return a.db.GetWorkspaceByDriveFolderID(folderID)
 }
 
 func (a *App) CreateWorkspace(name string, driveFolderID string) (*models.Workspace, error) {
@@ -193,8 +405,126 @@ func (a *App) CreateDocument(title string, parentID string, isFolder bool) (*mod
 	return a.db.CreateDocument(title, parentID, ws.ID, isFolder)
 }
 
+// CreateDocumentWithContent creates a new draft document (optionally resolving/creating
+// intermediate folders from parentPath), writes content, validates any ue:// links
+// when UE is online, and broadcasts tree:changed.
+func (a *App) CreateDocumentWithContent(title string, parentID string, parentPath string, content string, isFolder bool, source string) (*models.DocumentWithHash, error) {
+	ws, _ := a.db.GetActiveWorkspace()
+	if ws == nil {
+		return nil, fmt.Errorf("no active workspace — create or select a workspace first")
+	}
+
+	resolvedParentID, err := a.ensureParentFolderPath(ws.ID, parentID, parentPath)
+	if err != nil {
+		return nil, err
+	}
+
+	doc, err := a.db.CreateDocument(title, resolvedParentID, ws.ID, isFolder)
+	if err != nil {
+		return nil, err
+	}
+
+	if !isFolder && content != "" {
+		doc, err = a.db.UpdateDocument(doc.ID, title, content)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	wrapped := a.wrapDocumentWithHash(doc, !isFolder)
+	a.eventBus.Emit("tree:changed", map[string]any{"workspaceId": ws.ID})
+	return wrapped, nil
+}
+
+func (a *App) ensureParentFolderPath(workspaceID, parentID, parentPath string) (string, error) {
+	if parentID != "" {
+		if _, err := a.getValidatedDoc(parentID); err != nil {
+			return "", fmt.Errorf("invalid parentId: %w", err)
+		}
+		return parentID, nil
+	}
+
+	parentPath = strings.TrimSpace(strings.ReplaceAll(parentPath, "\\", "/"))
+	parentPath = strings.Trim(parentPath, "/")
+	if parentPath == "" {
+		return "", nil
+	}
+
+	tree, err := a.db.GetDocumentTree(workspaceID)
+	if err != nil {
+		return "", err
+	}
+
+	segments := strings.Split(parentPath, "/")
+	curNodes := tree
+	curParentID := ""
+	for _, seg := range segments {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			continue
+		}
+		var found *models.TreeNode
+		for _, n := range curNodes {
+			if n.Document.IsFolder && strings.EqualFold(n.Document.Title, seg) {
+				found = n
+				break
+			}
+		}
+		if found != nil {
+			curParentID = found.Document.ID
+			curNodes = found.Children
+		} else {
+			created, err := a.db.CreateDocument(seg, curParentID, workspaceID, true)
+			if err != nil {
+				return "", err
+			}
+			curParentID = created.ID
+			curNodes = nil
+		}
+	}
+	return curParentID, nil
+}
+
+func (a *App) wrapDocumentWithHash(doc *models.Document, validateUE bool) *models.DocumentWithHash {
+	ueLinks := storage.ExtractUEURIs(doc.Content)
+	wrapped := &models.DocumentWithHash{
+		Document:    *doc,
+		ContentHash: storage.ContentHash(doc.Content),
+		UELinks:     ueLinks,
+	}
+	if validateUE && len(ueLinks) > 0 && a.appDataDir != "" {
+		wrapped.LinkValidation = server.ValidateUELinks(
+			context.Background(),
+			a.appDataDir,
+			a.ActiveWorkspaceDriveFolderID(),
+			ueLinks,
+		)
+	}
+	return wrapped
+}
+
 func (a *App) GetDocument(id string) (*models.Document, error) {
 	return a.getValidatedDoc(id)
+}
+
+func (a *App) GetDocumentWithHash(id string) (*models.DocumentWithHash, error) {
+	doc, err := a.getValidatedDoc(id)
+	if err != nil {
+		return nil, err
+	}
+	return a.wrapDocumentWithHash(doc, false), nil
+}
+
+func (a *App) ResolveDocument(driveFileID string, relPath string) (*models.DocumentWithHash, error) {
+	ws, _ := a.db.GetActiveWorkspace()
+	if ws == nil {
+		return nil, fmt.Errorf("no active workspace")
+	}
+	doc, err := a.db.ResolveDocument(ws.ID, driveFileID, relPath)
+	if err != nil {
+		return nil, err
+	}
+	return a.wrapDocumentWithHash(doc, false), nil
 }
 
 func (a *App) UpdateDocument(id string, title string, content string) (*models.Document, error) {
@@ -202,6 +532,139 @@ func (a *App) UpdateDocument(id string, title string, content string) (*models.D
 		return nil, err
 	}
 	return a.db.UpdateDocument(id, title, content)
+}
+
+// UpdateDocumentExternal updates a document from an external actor (AI/MCP/UE/other window)
+// with SHA-256 optimistic locking, validates ue:// links when UE is online, and broadcasts
+// doc:external-update + tree:changed so open editors stay in sync without auto-save clobbering.
+func (a *App) UpdateDocumentExternal(id string, title string, content string, expectedHash string, source string) (*models.DocumentWithHash, error) {
+	existing, err := a.getValidatedDoc(id)
+	if err != nil {
+		return nil, err
+	}
+	if expectedHash != "" {
+		curHash := storage.ContentHash(existing.Content)
+		if curHash != expectedHash {
+			return nil, &models.HashConflictError{
+				DocumentID:   id,
+				ExpectedHash: expectedHash,
+				CurrentHash:  curHash,
+			}
+		}
+	}
+	if strings.TrimSpace(title) == "" {
+		title = existing.Title
+	}
+	if strings.TrimSpace(source) == "" {
+		source = "external"
+	}
+
+	updated, err := a.db.UpdateDocument(id, title, content)
+	if err != nil {
+		return nil, err
+	}
+	wrapped := a.wrapDocumentWithHash(updated, true)
+
+	a.eventBus.Emit("doc:external-update", map[string]any{
+		"docId":       updated.ID,
+		"title":       updated.Title,
+		"content":     updated.Content,
+		"contentHash": wrapped.ContentHash,
+		"source":      source,
+	})
+	a.eventBus.Emit("tree:changed", map[string]any{"workspaceId": updated.WorkspaceID})
+
+	return wrapped, nil
+}
+
+// PatchSection updates or inserts a Markdown section with SHA-256 optimistic locking,
+// validates ue:// links when UE is online, and emits doc:external-update + tree:changed.
+func (a *App) PatchSection(docID string, heading string, newContent string, expectedHash string) (*models.DocumentWithHash, error) {
+	if _, err := a.getValidatedDoc(docID); err != nil {
+		return nil, err
+	}
+	updated, err := a.db.PatchSection(docID, heading, newContent, expectedHash)
+	if err != nil {
+		return nil, err
+	}
+	wrapped := a.wrapDocumentWithHash(updated, true)
+
+	a.eventBus.Emit("doc:external-update", map[string]any{
+		"docId":       updated.ID,
+		"title":       updated.Title,
+		"content":     updated.Content,
+		"contentHash": wrapped.ContentHash,
+		"source":      "ai",
+	})
+	a.eventBus.Emit("tree:changed", map[string]any{"workspaceId": updated.WorkspaceID})
+
+	return wrapped, nil
+}
+
+// AppendToDocument appends content with SHA-256 optimistic locking, validates ue:// links
+// when UE is online, and emits doc:external-update + tree:changed.
+func (a *App) AppendToDocument(docID string, appendContent string, expectedHash string) (*models.DocumentWithHash, error) {
+	if _, err := a.getValidatedDoc(docID); err != nil {
+		return nil, err
+	}
+	updated, err := a.db.AppendToDocument(docID, appendContent, expectedHash)
+	if err != nil {
+		return nil, err
+	}
+	wrapped := a.wrapDocumentWithHash(updated, true)
+
+	a.eventBus.Emit("doc:external-update", map[string]any{
+		"docId":       updated.ID,
+		"title":       updated.Title,
+		"content":     updated.Content,
+		"contentHash": wrapped.ContentHash,
+		"source":      "ai",
+	})
+	a.eventBus.Emit("tree:changed", map[string]any{"workspaceId": updated.WorkspaceID})
+
+	return wrapped, nil
+}
+
+// === UE Backlinks & Reference Rewriting ===
+
+func (a *App) GetBacklinks(targetPath string, targetGUID string) ([]models.BacklinkResult, error) {
+	ws, _ := a.db.GetActiveWorkspace()
+	if ws == nil {
+		return []models.BacklinkResult{}, nil
+	}
+	return a.db.GetBacklinks(ws.ID, targetPath, targetGUID)
+}
+
+func (a *App) RewriteUEReference(oldPath string, newPath string) ([]string, error) {
+	ws, _ := a.db.GetActiveWorkspace()
+	if ws == nil {
+		return nil, fmt.Errorf("no active workspace")
+	}
+	updatedIDs, err := a.db.RewriteUEReference(ws.ID, oldPath, newPath)
+	if err != nil {
+		return nil, err
+	}
+	for _, docID := range updatedIDs {
+		doc, getErr := a.db.GetDocument(docID)
+		if getErr != nil || doc == nil {
+			continue
+		}
+		a.eventBus.Emit("doc:external-update", map[string]any{
+			"docId":       doc.ID,
+			"title":       doc.Title,
+			"content":     doc.Content,
+			"contentHash": storage.ContentHash(doc.Content),
+			"source":      "ue-rename",
+		})
+	}
+	if len(updatedIDs) > 0 {
+		a.eventBus.Emit("tree:changed", map[string]any{"workspaceId": ws.ID})
+	}
+	return updatedIDs, nil
+}
+
+func (a *App) RebuildUERefsIndex() error {
+	return a.db.RebuildUERefsIndex()
 }
 
 // DeleteDocument deletes a page or folder (and its children) for everyone:
@@ -362,26 +825,115 @@ func (a *App) SearchDocuments(query string) ([]models.SearchResult, error) {
 
 // === Sync ===
 
-// TriggerSync pulls published content from Drive (refresh only, no push).
-func (a *App) TriggerSync() error {
+// TriggerSync pulls published content from Drive (refresh only, no push) and prunes
+// remote deletions. Emits sync:docs-updated with {updatedIds, deletedIds, detachedIds}.
+func (a *App) TriggerSync() (*models.SyncResult, error) {
 	if a.syncMgr == nil {
-		return fmt.Errorf("not signed in")
+		return nil, fmt.Errorf("not signed in")
 	}
 	ws, err := a.db.GetActiveWorkspace()
 	if err != nil || ws == nil {
-		return fmt.Errorf("no active workspace")
+		return nil, fmt.Errorf("no active workspace")
 	}
-	updatedIDs, syncErr := a.syncMgr.SyncWorkspace(ws)
-
-	if len(updatedIDs) > 0 {
-		wailsRuntime.EventsEmit(a.ctx, "sync:docs-updated", updatedIDs)
+	res, syncErr := a.syncMgr.SyncWorkspace(ws)
+	if syncErr != nil {
+		return nil, syncErr
 	}
 
-	return syncErr
+	if len(res.UpdatedIDs) > 0 || len(res.DeletedIDs) > 0 || len(res.DetachedIDs) > 0 {
+		a.eventBus.Emit("sync:docs-updated", map[string]any{
+			"updatedIds":  res.UpdatedIDs,
+			"deletedIds":  res.DeletedIDs,
+			"detachedIds": res.DetachedIDs,
+		})
+	}
+
+	return res, nil
 }
 
-// PublishDocument pushes a document (and its parent folders) to Google Drive.
+// CheckRemoteUpdates checks Google Drive read-only for teammate updates and emits collab:remote-updates.
+func (a *App) CheckRemoteUpdates() (*models.RemoteUpdateSummary, error) {
+	if a.syncMgr == nil {
+		return nil, fmt.Errorf("not signed in")
+	}
+	ws, err := a.db.GetActiveWorkspace()
+	if err != nil || ws == nil {
+		return nil, fmt.Errorf("no active workspace")
+	}
+	summary, err := a.syncMgr.CheckRemoteUpdates(ws)
+	if err != nil {
+		return nil, err
+	}
+	a.eventBus.Emit("collab:remote-updates", summary)
+	return summary, nil
+}
+
+// PublishDocument pushes a document (and its parent folders) to Google Drive after
+// verifying that no collaborator has pushed a newer version since our last sync.
 func (a *App) PublishDocument(docID string) (*models.Document, error) {
+	return a.publishDocument(docID, false)
+}
+
+// ForcePublishDocument publishes a document to Google Drive, explicitly overwriting
+// any newer remote version after the user has reviewed a conflict.
+func (a *App) ForcePublishDocument(docID string) (*models.Document, error) {
+	return a.publishDocument(docID, true)
+}
+
+// DiscardDraftAndPull discards unpublished local edits on a previously published
+// document and pulls the latest version from Google Drive, resetting status to
+// "published", clearing dirty state, and updating DriveModifiedAt.
+func (a *App) DiscardDraftAndPull(docID string) (*models.Document, error) {
+	if a.driveClient == nil {
+		return nil, fmt.Errorf("not signed in")
+	}
+	doc, err := a.getValidatedDoc(docID)
+	if err != nil {
+		return nil, err
+	}
+	if doc.DriveFileID == "" {
+		return nil, fmt.Errorf("document has not been published to Drive yet")
+	}
+	ws, err := a.db.GetActiveWorkspace()
+	if err != nil || ws == nil {
+		return nil, fmt.Errorf("no active workspace")
+	}
+
+	meta, err := a.driveClient.GetFileMetadata(doc.DriveFileID)
+	if err != nil {
+		return nil, fmt.Errorf("fetch Drive metadata: %w", err)
+	}
+	remoteContent, err := a.driveClient.DownloadFile(doc.DriveFileID)
+	if err != nil {
+		return nil, fmt.Errorf("download Drive file: %w", err)
+	}
+	remoteContent = drive.RewriteImagePaths(remoteContent, ws.ID)
+
+	title := doc.Title
+	if meta != nil && meta.Name != "" {
+		title = strings.TrimSuffix(meta.Name, ".md")
+	}
+
+	if err := a.db.UpdateDocumentFromSync(doc.ID, title, remoteContent); err != nil {
+		return nil, err
+	}
+	if err := a.db.SetDocumentStatus(doc.ID, "published"); err != nil {
+		return nil, err
+	}
+	if meta != nil && !meta.ModifiedTime.IsZero() {
+		if err := a.db.SetDriveModifiedAt(doc.ID, meta.ModifiedTime); err != nil {
+			return nil, err
+		}
+	}
+	if err := a.db.ClearDirty(doc.ID); err != nil {
+		return nil, err
+	}
+
+	a.eventBus.Emit("tree:changed", map[string]any{"workspaceId": ws.ID})
+	return a.db.GetDocument(docID)
+}
+
+func (a *App) publishDocument(docID string, force bool) (*models.Document, error) {
 	if a.driveClient == nil {
 		return nil, fmt.Errorf("not signed in")
 	}
@@ -394,6 +946,25 @@ func (a *App) PublishDocument(docID string) (*models.Document, error) {
 		return nil, fmt.Errorf("no active workspace")
 	}
 
+	// Pre-publish conflict check: ensure we never silently clobber a teammate's newer Drive edit
+	if !force && !doc.IsFolder && doc.DriveFileID != "" && doc.DriveModifiedAt != nil {
+		meta, metaErr := a.driveClient.GetFileMetadata(doc.DriveFileID)
+		if metaErr == nil && meta != nil && !meta.ModifiedTime.IsZero() {
+			if meta.ModifiedTime.Truncate(time.Millisecond).After(doc.DriveModifiedAt.Truncate(time.Millisecond)) {
+				remoteContent, _ := a.driveClient.DownloadFile(doc.DriveFileID)
+				if remoteContent != "" {
+					remoteContent = drive.RewriteImagePaths(remoteContent, ws.ID)
+				}
+				return nil, &models.PublishConflictError{
+					DocumentID:        doc.ID,
+					RemoteModifiedAt:  meta.ModifiedTime,
+					LastModifyingUser: meta.LastModifyingUser,
+					RemoteContent:     remoteContent,
+				}
+			}
+		}
+	}
+
 	// Ensure parent folders exist on Drive (publish ancestors first)
 	driveFolderID := ws.DriveFolderID
 	if doc.ParentID != "" {
@@ -403,35 +974,45 @@ func (a *App) PublishDocument(docID string) (*models.Document, error) {
 		}
 	}
 
+	targetDriveID := doc.DriveFileID
 	if doc.IsFolder {
 		// Publish folder
-		if doc.DriveFileID == "" {
+		if targetDriveID == "" {
 			folder, err := a.driveClient.CreateFolder(doc.Title, driveFolderID)
 			if err != nil {
 				return nil, fmt.Errorf("create Drive folder: %w", err)
 			}
+			targetDriveID = folder.ID
 			a.db.SetDriveFileID(doc.ID, folder.ID)
 		}
 	} else {
 		// Publish document
 		fileName := doc.Title + ".md"
-		if doc.DriveFileID == "" {
+		if targetDriveID == "" {
 			fileID, err := a.driveClient.CreateFile(fileName, driveFolderID, doc.Content)
 			if err != nil {
 				return nil, fmt.Errorf("create Drive file: %w", err)
 			}
+			targetDriveID = fileID
 			a.db.SetDriveFileID(doc.ID, fileID)
 		} else {
-			if err := a.driveClient.UpdateFile(doc.DriveFileID, fileName, doc.Content); err != nil {
+			if err := a.driveClient.UpdateFile(targetDriveID, fileName, doc.Content); err != nil {
 				return nil, fmt.Errorf("update Drive file: %w", err)
 			}
 		}
 	}
 
+	// Record Drive's authoritative modifiedTime (falling back to local UTC) to avoid clock-skew conflicts
+	modTime := time.Now().UTC()
+	if targetDriveID != "" {
+		if meta, metaErr := a.driveClient.GetFileMetadata(targetDriveID); metaErr == nil && meta != nil && !meta.ModifiedTime.IsZero() {
+			modTime = meta.ModifiedTime
+		}
+	}
+
 	// Mark as published
-	now := time.Now().UTC()
 	a.db.SetDocumentStatus(doc.ID, "published")
-	a.db.SetDriveModifiedAt(doc.ID, now)
+	a.db.SetDriveModifiedAt(doc.ID, modTime)
 	a.db.ClearDirty(doc.ID)
 
 	// Upload any images referenced in the content that haven't been synced
@@ -483,7 +1064,7 @@ func (a *App) publishReferencedImages(content string, ws *models.Workspace) {
 		return
 	}
 
-	dataDir, err := appDataDir()
+	dataDir, err := a.effectiveAppDataDir()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "publishReferencedImages: appDataDir error: %v\n", err)
 		return
@@ -684,6 +1265,9 @@ func (a *App) RestoreVersion(docID string, revisionID string) (*models.Document,
 // === Export ===
 
 func (a *App) ExportWorkspace() (string, error) {
+	if !a.isWails || a.ctx == nil {
+		return "", fmt.Errorf("directory picker unavailable in headless mode — use ExportWorkspaceToDir")
+	}
 	destPath, err := wailsRuntime.OpenDirectoryDialog(a.ctx, wailsRuntime.OpenDialogOptions{
 		Title: "Choose Export Destination",
 	})
@@ -692,6 +1276,15 @@ func (a *App) ExportWorkspace() (string, error) {
 	}
 	if destPath == "" {
 		return "", fmt.Errorf("no folder selected")
+	}
+	return a.ExportWorkspaceToDir(destPath)
+}
+
+// ExportWorkspaceToDir exports the active workspace directly into destPath (for UE embedded / headless mode).
+func (a *App) ExportWorkspaceToDir(destPath string) (string, error) {
+	destPath = strings.TrimSpace(destPath)
+	if destPath == "" {
+		return "", fmt.Errorf("no destination folder provided")
 	}
 
 	ws, err := a.db.GetActiveWorkspace()
@@ -731,7 +1324,7 @@ func (a *App) UpdateSettings(syncIntervalSecs int, theme string, autoSaveDelaySe
 	if err := a.db.UpdateSettings(s); err != nil {
 		return nil, err
 	}
-	wailsRuntime.EventsEmit(a.ctx, "settings:changed", s)
+	a.eventBus.Emit("settings:changed", s)
 	return &s, nil
 }
 
@@ -743,7 +1336,7 @@ func (a *App) UploadImage(base64Data string, filename string) (string, error) {
 		return "", fmt.Errorf("no active workspace")
 	}
 
-	dataDir, err := appDataDir()
+	dataDir, err := a.effectiveAppDataDir()
 	if err != nil {
 		return "", err
 	}
@@ -796,7 +1389,8 @@ func (a *App) UploadImage(base64Data string, filename string) (string, error) {
 	localPath := filepath.Join(cacheDir, id)
 	// Verify the resolved path stays inside the cache directory
 	absPath, err := filepath.Abs(localPath)
-	if err != nil || !strings.HasPrefix(absPath, cacheDir) {
+	absCacheDir, _ := filepath.Abs(cacheDir)
+	if err != nil || absCacheDir == "" || !strings.HasPrefix(absPath, absCacheDir+string(filepath.Separator)) {
 		return "", fmt.Errorf("invalid image filename")
 	}
 
@@ -828,7 +1422,7 @@ func (a *App) UploadImage(base64Data string, filename string) (string, error) {
 // === Debug ===
 
 func (a *App) DumpLogs(logs string) (string, error) {
-	dataDir, err := appDataDir()
+	dataDir, err := a.effectiveAppDataDir()
 	if err != nil {
 		return "", err
 	}

@@ -61,7 +61,9 @@ func (c *Client) ListFolders(parentID string) ([]models.DriveFolder, error) {
 			Q(q).
 			Fields("nextPageToken, files(id, name, parents)").
 			OrderBy("name").
-			PageSize(100)
+			PageSize(100).
+			SupportsAllDrives(true).
+			IncludeItemsFromAllDrives(true)
 
 		if pageToken != "" {
 			call = call.PageToken(pageToken)
@@ -132,7 +134,9 @@ func (c *Client) ListFiles(folderID string) ([]*drive.File, error) {
 		call := c.service.Files.List().
 			Q(q).
 			Fields("nextPageToken, files(id, name, mimeType, modifiedTime, size)").
-			PageSize(100)
+			PageSize(100).
+			SupportsAllDrives(true).
+			IncludeItemsFromAllDrives(true)
 
 		if pageToken != "" {
 			call = call.PageToken(pageToken)
@@ -154,7 +158,7 @@ func (c *Client) ListFiles(folderID string) ([]*drive.File, error) {
 }
 
 func (c *Client) DownloadFile(fileID string) (string, error) {
-	resp, err := c.service.Files.Get(fileID).Download()
+	resp, err := c.service.Files.Get(fileID).SupportsAllDrives(true).Download()
 	if err != nil {
 		return "", fmt.Errorf("download file: %w", err)
 	}
@@ -228,6 +232,35 @@ func (c *Client) GetFileModifiedTime(fileID string) (string, error) {
 	return f.ModifiedTime, nil
 }
 
+// GetFileMetadata returns a file's modifiedTime and lastModifyingUser from Google Drive.
+func (c *Client) GetFileMetadata(fileID string) (*models.FileMetadata, error) {
+	f, err := c.service.Files.Get(fileID).
+		Fields("id, name, modifiedTime, lastModifyingUser(displayName, emailAddress)").
+		SupportsAllDrives(true).
+		Do()
+	if err != nil {
+		return nil, fmt.Errorf("get file metadata: %w", err)
+	}
+
+	meta := &models.FileMetadata{
+		ID:   f.Id,
+		Name: f.Name,
+	}
+	if f.ModifiedTime != "" {
+		if t, err := parseDriveTime(f.ModifiedTime); err == nil {
+			meta.ModifiedTime = t
+		}
+	}
+	if f.LastModifyingUser != nil {
+		if f.LastModifyingUser.DisplayName != "" {
+			meta.LastModifyingUser = f.LastModifyingUser.DisplayName
+		} else {
+			meta.LastModifyingUser = f.LastModifyingUser.EmailAddress
+		}
+	}
+	return meta, nil
+}
+
 // Revisions / version history
 
 func (c *Client) ListRevisions(fileID string) ([]models.Revision, error) {
@@ -272,7 +305,7 @@ func (c *Client) DownloadRevision(fileID, revisionID string) (string, error) {
 
 // DownloadBinaryData downloads a file's raw bytes from Drive (for images, etc.)
 func (c *Client) DownloadBinaryData(fileID string) ([]byte, error) {
-	resp, err := c.service.Files.Get(fileID).Download()
+	resp, err := c.service.Files.Get(fileID).SupportsAllDrives(true).Download()
 	if err != nil {
 		return nil, fmt.Errorf("download binary: %w", err)
 	}
@@ -424,6 +457,7 @@ func (c *Client) AddPermission(folderID, email, role string) (*drive.Permission,
 
 	created, err := c.service.Permissions.Create(folderID, perm).
 		SendNotificationEmail(true).
+		SupportsAllDrives(true).
 		Fields("id, emailAddress, role, displayName").
 		Do()
 	if err != nil {
@@ -435,6 +469,7 @@ func (c *Client) AddPermission(folderID, email, role string) (*drive.Permission,
 
 func (c *Client) ListPermissions(folderID string) ([]*drive.Permission, error) {
 	result, err := c.service.Permissions.List(folderID).
+		SupportsAllDrives(true).
 		Fields("permissions(id, emailAddress, role, displayName, type)").
 		Do()
 	if err != nil {
@@ -445,7 +480,9 @@ func (c *Client) ListPermissions(folderID string) ([]*drive.Permission, error) {
 }
 
 func (c *Client) RemovePermission(folderID, permissionID string) error {
-	err := c.service.Permissions.Delete(folderID, permissionID).Do()
+	err := c.service.Permissions.Delete(folderID, permissionID).
+		SupportsAllDrives(true).
+		Do()
 	if err != nil {
 		return fmt.Errorf("remove permission: %w", err)
 	}

@@ -1,0 +1,15 @@
+Binaries/
+Intermediate/
+Saved/
+DerivedDataCache/
+*.pdb
+*.exp
+*.lib
+*.dll
+*.obj
+*.sln
+*.suo
+*.opensdf
+*.sdf
+*.VC.db
+.vs/

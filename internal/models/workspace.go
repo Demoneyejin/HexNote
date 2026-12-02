@@ -63,3 +63,43 @@ type SyncStatus struct {
 	Message    string     `json:"message"`
 	LastSynced *time.Time `json:"lastSynced,omitempty"`
 }
+
+// FileMetadata holds Drive file metadata used for pre-publish conflict detection.
+type FileMetadata struct {
+	ID                string    `json:"id"`
+	Name              string    `json:"name"`
+	ModifiedTime      time.Time `json:"modifiedTime"`
+	LastModifyingUser string    `json:"lastModifyingUser,omitempty"`
+}
+
+// SyncResult describes changes applied during SyncWorkspace.
+type SyncResult struct {
+	UpdatedIDs  []string `json:"updatedIds"`
+	DeletedIDs  []string `json:"deletedIds"`
+	DetachedIDs []string `json:"detachedIds"`
+}
+
+// RemoteUpdateSummary describes remote changes detected without mutating local DB.
+type RemoteUpdateSummary struct {
+	Count  int      `json:"count"`
+	Titles []string `json:"titles"`
+}
+
+// ServerInfo describes the running local HexNote HTTP+WS daemon (stored in server.json).
+type ServerInfo struct {
+	Port    int    `json:"port"`
+	Token   string `json:"token"`
+	PID     int    `json:"pid"`
+	Version string `json:"version"`
+}
+
+// UEInstance describes a live Unreal Engine Editor instance (stored in ue_instances/<hash>.json).
+type UEInstance struct {
+	ProjectName            string `json:"projectName"`
+	UProjectPath           string `json:"uprojectPath"`
+	Port                   int    `json:"port"`
+	Token                  string `json:"token,omitempty"`
+	PID                    int    `json:"pid"`
+	EngineVersion          string `json:"engineVersion,omitempty"`
+	WorkspaceDriveFolderID string `json:"workspaceDriveFolderId,omitempty"`
+}
