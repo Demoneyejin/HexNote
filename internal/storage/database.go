@@ -119,6 +119,16 @@ func (d *Database) migrate() error {
 
 	CREATE INDEX IF NOT EXISTS idx_ue_refs_ws_path ON document_ue_refs(workspace_id, target_path);
 	CREATE INDEX IF NOT EXISTS idx_ue_refs_ws_guid ON document_ue_refs(workspace_id, target_guid);
+
+	-- Drive files whose page was deleted locally but that could not be moved
+	-- to the Drive trash yet (offline, no permission). Sync skips these IDs so
+	-- the page does not come back, and retries the trash on every refresh.
+	CREATE TABLE IF NOT EXISTS deleted_drive_files (
+		workspace_id TEXT NOT NULL,
+		drive_file_id TEXT NOT NULL,
+		deleted_at TEXT DEFAULT (datetime('now')),
+		PRIMARY KEY (workspace_id, drive_file_id)
+	);
 	`
 
 	if _, err := d.db.Exec(schema); err != nil {
@@ -136,14 +146,14 @@ func (d *Database) migrate() error {
 		d.db.Exec("UPDATE documents SET status = 'published' WHERE drive_file_id IS NOT NULL AND drive_file_id != ''")
 	}
 
-	// Backfill document_ue_refs once if upgrading an existing database that has ue:// links
-	var refCount int
-	if err := d.db.QueryRow("SELECT COUNT(*) FROM document_ue_refs").Scan(&refCount); err == nil && refCount == 0 {
-		var ueDocCount int
-		if err := d.db.QueryRow("SELECT COUNT(*) FROM documents WHERE is_folder = 0 AND instr(content, 'ue://') > 0").Scan(&ueDocCount); err == nil && ueDocCount > 0 {
-			_ = d.RebuildUERefsIndex()
-		}
-	}
+	// Rebuild the ue:// backlinks index on every open. document_ue_refs is
+	// derived data, and builds without the UE integration (older main
+	// builds) share this database: they write and delete pages without
+	// maintaining the index, so a non-empty index can still be stale
+	// (missing links, or rows for pages that no longer exist). A full
+	// rebuild is one pass over page content, cheap for a notes database,
+	// and needs no version marker that those builds would not update.
+	_ = d.RebuildUERefsIndex()
 
 	return nil
 }

@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net/url"
@@ -11,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"hexnote/internal/drive"
@@ -25,6 +29,7 @@ import (
 )
 
 // driveClientAPI is the Drive API surface used by App (*drive.Client implements it).
+// Unit tests substitute an in-memory fake or a *drive.Client pointed at drivefake.
 type driveClientAPI interface {
 	drive.DriveSyncClient
 	GetUserEmail() (string, error)
@@ -32,12 +37,12 @@ type driveClientAPI interface {
 	CreateFolder(name, parentID string) (*models.DriveFolder, error)
 	SearchSharedFolders(query string) ([]models.DriveFolder, error)
 	GetFolderByID(folderID string) (*models.DriveFolder, error)
-	CreateFile(name, folderID, content string) (string, error)
-	UpdateFile(fileID, name, content string) error
+	CreateFile(name, folderID, content string) (string, time.Time, error)
+	UpdateFile(fileID, name, content string) (time.Time, error)
+	RenameFile(fileID, name string) error
+	MoveFile(fileID, newParentID string, oldParents []string) error
 	UploadBinaryFile(name, folderID string, data []byte) (string, error)
 	EnsureFolder(parentID, name string) (string, error)
-	TrashFile(fileID string) error
-	GetFileMetadata(fileID string) (*models.FileMetadata, error)
 	AddPermission(folderID, email, role string) (*googledrive.Permission, error)
 	ListPermissions(folderID string) ([]*googledrive.Permission, error)
 	RemovePermission(folderID, permissionID string) error
@@ -46,13 +51,22 @@ type driveClientAPI interface {
 }
 
 type App struct {
-	ctx         context.Context
-	isWails     bool
-	db          *storage.Database
-	appDataDir  string
-	authMgr     *drive.AuthManager
+	ctx        context.Context
+	isWails    bool
+	db         *storage.Database
+	appDataDir string
+	authMgr    *drive.AuthManager
+
+	// driveMu guards driveClient and syncMgr. Wails and the HTTP RPC server
+	// run bound methods concurrently and an expired sign-in clears both, so
+	// methods take one snapshot through client()/syncer() instead of reading
+	// the fields.
+	driveMu     sync.RWMutex
 	driveClient driveClientAPI
 	syncMgr     *drive.SyncManager
+
+	// eventBus delivers every backend event to the Wails runtime (GUI mode)
+	// and to WebSocket subscribers (UE embedded tab, browser, tests).
 	eventBus    *server.EventBus
 	localServer *server.Server
 	listenPort  int
@@ -63,6 +77,19 @@ func NewApp() *App {
 	return &App{
 		eventBus: server.NewEventBus(),
 	}
+}
+
+// emit sends an event to every frontend (Wails window and WebSocket clients).
+// data is the single payload the JS handler receives (nil for none).
+func (a *App) emit(name string, data any) {
+	if a.eventBus != nil {
+		a.eventBus.Emit(name, data)
+	}
+}
+
+// notify shows a toast in the frontend (level: info, success, warning, error).
+func (a *App) notify(level, message string) {
+	a.emit("notification", map[string]string{"level": level, "message": message})
 }
 
 func (a *App) effectiveAppDataDir() (string, error) {
@@ -108,7 +135,7 @@ func (a *App) initCore(ctx context.Context, dataDir string, isWails bool) error 
 	if isWails && ctx != nil {
 		a.authMgr.SetWailsContext(ctx)
 	}
-	a.authMgr.LoadCredentials() // no-op if credentials.json missing
+	a.authMgr.LoadCredentials() // no-op if neither a pasted nor a bundled client exists
 
 	// If we have a valid token, connect to Drive
 	if a.authMgr.HasValidToken() {
@@ -168,8 +195,93 @@ func (a *App) initDriveClient() {
 		fmt.Fprintf(os.Stderr, "Failed to create drive client: %v\n", err)
 		return
 	}
+	a.setDrive(client)
+}
+
+// client returns the current Drive client, or nil when signed out.
+func (a *App) client() driveClientAPI {
+	a.driveMu.RLock()
+	defer a.driveMu.RUnlock()
+	return a.driveClient
+}
+
+// syncer returns the current sync manager, or nil when signed out.
+func (a *App) syncer() *drive.SyncManager {
+	a.driveMu.RLock()
+	defer a.driveMu.RUnlock()
+	return a.syncMgr
+}
+
+// setDrive installs a Drive client (and a sync manager for it); nil clears both.
+// Callers pass an untyped nil to sign out, never a typed nil pointer.
+func (a *App) setDrive(client driveClientAPI) {
+	a.driveMu.Lock()
+	defer a.driveMu.Unlock()
 	a.driveClient = client
-	a.syncMgr = drive.NewSyncManager(client, a.db, a.appDataDir)
+	a.syncMgr = nil
+	if client != nil {
+		a.syncMgr = drive.NewSyncManager(client, a.db, a.appDataDir)
+	}
+}
+
+// === Errors ===
+//
+// Errors returned to the frontend start with a stable prefix that
+// describeError() in app.js maps to a sentence and an action:
+//   ERR_AUTH:      sign-in expired or missing  -> Sign in again
+//   ERR_OFFLINE:   Google Drive not reachable  -> Retry
+//   ERR_FORBIDDEN: no permission on Drive      -> Open folder in Drive
+//   ERR_NOTFOUND:  file or folder is gone      -> Refresh
+//   ERR_INVALID:   bad input; the rest of the message is shown as is
+// The rest of the message is detail for the console and log.
+//
+// A publish conflict is not a prefixed string: it is a *models.PublishConflictError
+// ("PUBLISH_CONFLICT:{json}" over Wails, HTTP 409 {"conflict": {...}} over the
+// daemon), which HexAPI's conflict parser and the MCP server both understand.
+
+var errNotSignedIn = errors.New("ERR_AUTH: not signed in to Google")
+
+// driveErr turns a Drive failure into a prefixed error. An expired or revoked
+// sign-in also ends the session, so the UI can ask the user to sign in again
+// instead of failing every call with raw OAuth text.
+func (a *App) driveErr(action string, err error) error {
+	if err == nil {
+		return nil
+	}
+	// Already carries a code (for example ERR_INVALID from the client).
+	if strings.HasPrefix(err.Error(), "ERR_") {
+		return err
+	}
+	switch drive.Classify(err) {
+	case drive.KindAuth:
+		a.expireSession(true)
+		return fmt.Errorf("ERR_AUTH: %s: Google sign-in expired: %v", action, err)
+	case drive.KindOffline:
+		return fmt.Errorf("ERR_OFFLINE: %s: %v", action, err)
+	case drive.KindForbidden:
+		return fmt.Errorf("ERR_FORBIDDEN: %s: %v", action, err)
+	case drive.KindNotFound:
+		return fmt.Errorf("ERR_NOTFOUND: %s: %v", action, err)
+	}
+	return fmt.Errorf("%s: %w", action, err)
+}
+
+// expireSession forgets a sign-in that Google no longer accepts: the saved
+// token is deleted, Drive access is dropped and, if notify is set, the
+// frontend receives auth:expired. Local pages are not touched.
+func (a *App) expireSession(notify bool) {
+	a.driveMu.Lock()
+	wasSignedIn := a.driveClient != nil
+	a.driveClient = nil
+	a.syncMgr = nil
+	a.driveMu.Unlock()
+
+	if a.authMgr != nil {
+		a.authMgr.SignOut()
+	}
+	if notify && wasSignedIn {
+		a.emit("auth:expired", nil)
+	}
 }
 
 func (a *App) shutdown(ctx context.Context) {
@@ -277,34 +389,74 @@ func (a *App) ActiveWorkspaceDriveFolderID() string {
 
 // DownloadImageForCache implements server.Backend for on-demand Drive image fallback.
 func (a *App) DownloadImageForCache(wsID, filename string) ([]byte, error) {
-	if a.db == nil || a.driveClient == nil {
-		return nil, fmt.Errorf("not signed in")
+	client := a.client()
+	if a.db == nil || client == nil {
+		return nil, errNotSignedIn
 	}
 	imgAsset, err := a.db.GetImageAsset(wsID, filename)
 	if err != nil || imgAsset == nil || imgAsset.DriveFileID == "" {
 		return nil, fmt.Errorf("image not found")
 	}
-	return a.driveClient.DownloadBinaryData(imgAsset.DriveFileID)
+	return client.DownloadBinaryData(imgAsset.DriveFileID)
 }
 
 // === Auth methods ===
 
+// GetAuthStatus reports whether credentials exist and whether the user is
+// signed in. The sign-in is checked against Google: if the refresh token was
+// revoked or expired, the session ends here and SessionExpired is set. When
+// Google cannot be reached the user stays signed in (working offline) and the
+// last known email is reported.
 func (a *App) GetAuthStatus() (*models.AuthStatus, error) {
+	client := a.client()
 	status := &models.AuthStatus{
-		HasCredentials: a.authMgr != nil && a.authMgr.HasCredentials(),
-		IsSignedIn:     a.authMgr != nil && a.authMgr.HasValidToken() && a.driveClient != nil,
+		BundledAvailable: drive.BundledClientAvailable(),
 	}
-	if status.IsSignedIn {
-		email, err := a.driveClient.GetUserEmail()
-		if err == nil {
-			status.UserEmail = email
-		}
+	if a.authMgr != nil {
+		status.HasCredentials = a.authMgr.HasCredentials()
+		status.IsSignedIn = a.authMgr.HasValidToken() && client != nil
+		status.Mode = a.authMgr.Mode()
+	}
+	if !status.IsSignedIn {
+		return status, nil
+	}
+	email, err := client.GetUserEmail()
+	switch {
+	case err == nil:
+		status.UserEmail = email
+		a.db.SetSetting("accountEmail", email)
+	case drive.Classify(err) == drive.KindAuth:
+		a.expireSession(false)
+		status.IsSignedIn = false
+		status.SessionExpired = true
+	default:
+		status.UserEmail, _ = a.db.GetSetting("accountEmail")
+		status.Offline = drive.Classify(err) == drive.KindOffline
 	}
 	return status, nil
 }
 
+// ImportCredentials stores the user's OAuth client JSON. Tokens belong to a
+// client ID, so switching to a different client signs the user out.
 func (a *App) ImportCredentials(jsonContent string) error {
-	return a.authMgr.SaveCredentials(jsonContent)
+	if err := a.authMgr.SaveCredentials(jsonContent); err != nil {
+		return err
+	}
+	if !a.authMgr.HasValidToken() {
+		a.setDrive(nil)
+	}
+	return nil
+}
+
+// UseBundledCredentials switches to HexNote's own sign-in: the pasted client
+// is forgotten and the user signs in again through the bundled client.
+// Workspaces stay as they are; both clients ask for the same Drive access.
+func (a *App) UseBundledCredentials() error {
+	if !drive.BundledClientAvailable() {
+		return fmt.Errorf("ERR_INVALID: This build of HexNote has no built-in sign-in. Use your own Google Cloud credentials.")
+	}
+	a.setDrive(nil)
+	return a.authMgr.ClearCredentials()
 }
 
 func (a *App) StartOAuthFlow() error {
@@ -320,15 +472,36 @@ func (a *App) OnAuthComplete() (*models.AuthStatus, error) {
 }
 
 func (a *App) SignOut() error {
-	a.driveClient = nil
-	a.syncMgr = nil
+	a.setDrive(nil)
 	return a.authMgr.SignOut()
 }
 
 // === Workspace methods ===
 
+// GetWorkspaces lists workspaces with the user's access on each, where the
+// cached member list knows it.
 func (a *App) GetWorkspaces() ([]models.Workspace, error) {
-	return a.db.GetWorkspaces()
+	list, err := a.db.GetWorkspaces()
+	if err != nil {
+		return nil, err
+	}
+	email, _ := a.db.GetSetting("accountEmail")
+	if email == "" {
+		return list, nil
+	}
+	for i := range list {
+		members, err := a.db.GetWorkspaceMembers(list[i].ID)
+		if err != nil {
+			continue
+		}
+		for _, m := range members {
+			if strings.EqualFold(m.Email, email) {
+				list[i].Access = m.Role
+				break
+			}
+		}
+	}
+	return list, nil
 }
 
 func (a *App) GetActiveWorkspace() (*models.Workspace, error) {
@@ -363,36 +536,44 @@ func (a *App) RenameWorkspace(workspaceID string, newName string) error {
 // === Drive folder browsing ===
 
 func (a *App) ListDriveFolders(parentFolderID string) ([]models.DriveFolder, error) {
-	if a.driveClient == nil {
-		return nil, fmt.Errorf("not signed in")
+	client := a.client()
+	if client == nil {
+		return nil, errNotSignedIn
 	}
-	return a.driveClient.ListFolders(parentFolderID)
+	folders, err := client.ListFolders(parentFolderID)
+	return folders, a.driveErr("list Drive folders", err)
 }
 
 func (a *App) CreateDriveFolder(name string, parentFolderID string) (*models.DriveFolder, error) {
-	if a.driveClient == nil {
-		return nil, fmt.Errorf("not signed in")
+	client := a.client()
+	if client == nil {
+		return nil, errNotSignedIn
 	}
-	return a.driveClient.CreateFolder(name, parentFolderID)
+	folder, err := client.CreateFolder(name, parentFolderID)
+	return folder, a.driveErr("create Drive folder", err)
 }
 
 func (a *App) SearchSharedFolders(query string) ([]models.DriveFolder, error) {
-	if a.driveClient == nil {
-		return nil, fmt.Errorf("not signed in")
+	client := a.client()
+	if client == nil {
+		return nil, errNotSignedIn
 	}
-	return a.driveClient.SearchSharedFolders(query)
+	folders, err := client.SearchSharedFolders(query)
+	return folders, a.driveErr("search shared folders", err)
 }
 
 // ResolveFolderLink extracts a folder ID from a Google Drive URL and returns its metadata.
 func (a *App) ResolveFolderLink(link string) (*models.DriveFolder, error) {
-	if a.driveClient == nil {
-		return nil, fmt.Errorf("not signed in")
+	client := a.client()
+	if client == nil {
+		return nil, errNotSignedIn
 	}
 	folderID := parseDriveFolderID(link)
 	if folderID == "" {
-		return nil, fmt.Errorf("could not extract folder ID from the link")
+		return nil, fmt.Errorf("ERR_INVALID: That doesn't look like a Google Drive folder link.")
 	}
-	return a.driveClient.GetFolderByID(folderID)
+	folder, err := client.GetFolderByID(folderID)
+	return folder, a.driveErr("open folder link", err)
 }
 
 // === Document methods (workspace-aware) ===
@@ -432,7 +613,7 @@ func (a *App) CreateDocumentWithContent(title string, parentID string, parentPat
 	}
 
 	wrapped := a.wrapDocumentWithHash(doc, !isFolder)
-	a.eventBus.Emit("tree:changed", map[string]any{"workspaceId": ws.ID})
+	a.emit("tree:changed", map[string]any{"workspaceId": ws.ID})
 	return wrapped, nil
 }
 
@@ -534,6 +715,44 @@ func (a *App) UpdateDocument(id string, title string, content string) (*models.D
 	return a.db.UpdateDocument(id, title, content)
 }
 
+// RenameDocument changes only a document's title, so it can never overwrite
+// body edits. A page becomes a draft (the new name reaches Drive when it is
+// published). A folder has no content worth holding back, so a published
+// folder's rename is pushed to Drive right away; if that is not possible now
+// (offline, signed out) the folder becomes a draft and can be published later.
+func (a *App) RenameDocument(id string, title string) (*models.Document, error) {
+	doc, err := a.getValidatedDoc(id)
+	if err != nil {
+		return nil, err
+	}
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return nil, fmt.Errorf("ERR_INVALID: The name cannot be empty.")
+	}
+	if err := a.db.RenameDocument(id, title); err != nil {
+		return nil, err
+	}
+
+	if !doc.IsFolder || doc.DriveFileID == "" {
+		if !doc.IsFolder {
+			a.db.SetDocumentStatus(id, "draft")
+		}
+		return a.db.GetDocument(id)
+	}
+
+	status := "draft"
+	if client := a.client(); client != nil {
+		if err := client.RenameFile(doc.DriveFileID, title); err == nil {
+			status = "published"
+		} else {
+			// Keep the local rename; the folder shows as unpublished.
+			a.driveErr("rename Drive folder", err)
+		}
+	}
+	a.db.SetDocumentStatus(id, status)
+	return a.db.GetDocument(id)
+}
+
 // UpdateDocumentExternal updates a document from an external actor (AI/MCP/UE/other window)
 // with SHA-256 optimistic locking, validates ue:// links when UE is online, and broadcasts
 // doc:external-update + tree:changed so open editors stay in sync without auto-save clobbering.
@@ -565,14 +784,14 @@ func (a *App) UpdateDocumentExternal(id string, title string, content string, ex
 	}
 	wrapped := a.wrapDocumentWithHash(updated, true)
 
-	a.eventBus.Emit("doc:external-update", map[string]any{
+	a.emit("doc:external-update", map[string]any{
 		"docId":       updated.ID,
 		"title":       updated.Title,
 		"content":     updated.Content,
 		"contentHash": wrapped.ContentHash,
 		"source":      source,
 	})
-	a.eventBus.Emit("tree:changed", map[string]any{"workspaceId": updated.WorkspaceID})
+	a.emit("tree:changed", map[string]any{"workspaceId": updated.WorkspaceID})
 
 	return wrapped, nil
 }
@@ -589,14 +808,14 @@ func (a *App) PatchSection(docID string, heading string, newContent string, expe
 	}
 	wrapped := a.wrapDocumentWithHash(updated, true)
 
-	a.eventBus.Emit("doc:external-update", map[string]any{
+	a.emit("doc:external-update", map[string]any{
 		"docId":       updated.ID,
 		"title":       updated.Title,
 		"content":     updated.Content,
 		"contentHash": wrapped.ContentHash,
 		"source":      "ai",
 	})
-	a.eventBus.Emit("tree:changed", map[string]any{"workspaceId": updated.WorkspaceID})
+	a.emit("tree:changed", map[string]any{"workspaceId": updated.WorkspaceID})
 
 	return wrapped, nil
 }
@@ -613,14 +832,14 @@ func (a *App) AppendToDocument(docID string, appendContent string, expectedHash 
 	}
 	wrapped := a.wrapDocumentWithHash(updated, true)
 
-	a.eventBus.Emit("doc:external-update", map[string]any{
+	a.emit("doc:external-update", map[string]any{
 		"docId":       updated.ID,
 		"title":       updated.Title,
 		"content":     updated.Content,
 		"contentHash": wrapped.ContentHash,
 		"source":      "ai",
 	})
-	a.eventBus.Emit("tree:changed", map[string]any{"workspaceId": updated.WorkspaceID})
+	a.emit("tree:changed", map[string]any{"workspaceId": updated.WorkspaceID})
 
 	return wrapped, nil
 }
@@ -649,7 +868,7 @@ func (a *App) RewriteUEReference(oldPath string, newPath string) ([]string, erro
 		if getErr != nil || doc == nil {
 			continue
 		}
-		a.eventBus.Emit("doc:external-update", map[string]any{
+		a.emit("doc:external-update", map[string]any{
 			"docId":       doc.ID,
 			"title":       doc.Title,
 			"content":     doc.Content,
@@ -658,7 +877,7 @@ func (a *App) RewriteUEReference(oldPath string, newPath string) ([]string, erro
 		})
 	}
 	if len(updatedIDs) > 0 {
-		a.eventBus.Emit("tree:changed", map[string]any{"workspaceId": ws.ID})
+		a.emit("tree:changed", map[string]any{"workspaceId": ws.ID})
 	}
 	return updatedIDs, nil
 }
@@ -667,83 +886,143 @@ func (a *App) RebuildUERefsIndex() error {
 	return a.db.RebuildUERefsIndex()
 }
 
-// DeleteDocument deletes a page or folder (and its children) for everyone:
-// anything published is moved to the Drive trash first, then the local copy
-// is removed. Without the Drive step the page would stay visible to
-// collaborators and the next sync would re-create it locally.
-// If trashing fails, nothing is deleted locally so the user can retry.
+// DeleteDocument deletes a page (or folder and its contents) locally and moves
+// its Drive file to the Drive trash, so the page does not come back on the
+// next refresh here or on a teammate's PC. If the trash call cannot be made
+// now, the Drive ID is recorded as a tombstone: sync skips it and retries the
+// trash on every refresh.
 func (a *App) DeleteDocument(id string) error {
-	if _, err := a.getValidatedDoc(id); err != nil {
-		return err
-	}
-
-	node, err := a.findTreeNode(id)
+	doc, err := a.getValidatedDoc(id)
 	if err != nil {
 		return err
 	}
-	if trashIDs := driveIDsToTrash(node); len(trashIDs) > 0 {
-		if a.driveClient == nil {
-			return fmt.Errorf("sign in to delete published pages — they also need to be removed from Google Drive")
-		}
-		for _, fileID := range trashIDs {
-			if err := a.driveClient.TrashFile(fileID); err != nil {
-				return fmt.Errorf("couldn't remove it from Google Drive, so nothing was deleted (you may only have view access): %w", err)
+	driveIDs, err := a.db.DriveTrashRoots(id)
+	if err != nil {
+		return err
+	}
+	if err := a.db.DeleteDocument(id); err != nil {
+		return err
+	}
+	if len(driveIDs) == 0 {
+		return nil
+	}
+
+	wsID := doc.WorkspaceID
+	client := a.client()
+	var pending, forbidden int
+	for _, fileID := range driveIDs {
+		// Tombstone first: a refresh running while the trash call is in
+		// flight must not re-import the page as new.
+		a.db.AddDeletedDriveFile(wsID, fileID)
+		if client != nil {
+			err := client.TrashFile(fileID)
+			if err == nil || drive.IsNotFound(err) {
+				a.db.RemoveDeletedDriveFile(wsID, fileID)
+				continue
 			}
+			switch drive.Classify(err) {
+			case drive.KindForbidden:
+				forbidden++
+			case drive.KindAuth:
+				a.driveErr("move to Drive trash", err) // ends the session
+				pending++
+			default:
+				pending++
+			}
+			fmt.Fprintf(os.Stderr, "DeleteDocument: trash %s: %v\n", fileID, err)
+		} else {
+			pending++
 		}
 	}
 
-	return a.db.DeleteDocument(id)
+	switch {
+	case forbidden > 0:
+		a.notify("warning", "Deleted on this PC. You don't have permission to move the Drive file to trash, so teammates will still see it. Ask the folder owner to delete it.")
+	case pending > 0:
+		a.notify("warning", "Deleted on this PC. HexNote couldn't reach Google Drive and will move the Drive file to trash on the next refresh.")
+	}
+	return nil
 }
 
-// findTreeNode returns the subtree rooted at id within the active workspace.
-func (a *App) findTreeNode(id string) (*models.TreeNode, error) {
-	roots, err := a.GetDocumentTree()
+// MoveDocument moves a page or folder into another folder ("" = top level),
+// at the end.
+func (a *App) MoveDocument(id string, newParentID string) (*models.Document, error) {
+	return a.MoveDocumentTo(id, newParentID, "")
+}
+
+// MoveDocumentTo moves a page or folder into newParentID ("" = top level),
+// just before the sibling beforeID ("" = at the end). A published item is
+// moved on Drive too; an unpublished one only locally. If the Drive move
+// cannot be made now, the item becomes a draft and Publish completes it.
+// The order among siblings is kept on this PC only.
+func (a *App) MoveDocumentTo(id, newParentID, beforeID string) (*models.Document, error) {
+	doc, err := a.getValidatedDoc(id)
 	if err != nil {
 		return nil, err
 	}
-	var walk func([]*models.TreeNode) *models.TreeNode
-	walk = func(nodes []*models.TreeNode) *models.TreeNode {
-		for _, n := range nodes {
-			if n.Document.ID == id {
-				return n
-			}
-			if found := walk(n.Children); found != nil {
-				return found
-			}
+	if newParentID != "" {
+		parent, err := a.getValidatedDoc(newParentID)
+		if err != nil {
+			return nil, fmt.Errorf("ERR_INVALID: Pages can only be moved within the same workspace.")
 		}
-		return nil
+		if !parent.IsFolder {
+			return nil, fmt.Errorf("ERR_INVALID: Pages can only be moved into a folder.")
+		}
+		if a.db.IsDescendant(newParentID, id) {
+			return nil, fmt.Errorf("ERR_INVALID: A folder cannot be moved into itself.")
+		}
 	}
-	if n := walk(roots); n != nil {
-		return n, nil
+	if beforeID != "" {
+		if _, err := a.getValidatedDoc(beforeID); err != nil {
+			beforeID = ""
+		}
 	}
-	return nil, fmt.Errorf("document not found")
+
+	parentChanged := doc.ParentID != newParentID
+	if err := a.db.PlaceDocument(id, newParentID, beforeID); err != nil {
+		return nil, err
+	}
+	if !parentChanged || doc.DriveFileID == "" {
+		return a.db.GetDocument(id)
+	}
+
+	if err := a.moveOnDrive(doc, newParentID); err != nil {
+		a.driveErr("move on Drive", err) // ends the session if the sign-in expired
+		a.db.SetDocumentStatus(id, "draft")
+		a.notify("warning", "Moved on this PC. HexNote couldn't move it on Google Drive; publish it to finish the move.")
+	}
+	return a.db.GetDocument(id)
 }
 
-// driveIDsToTrash returns the Drive IDs of the topmost published items in a
-// subtree. A published item's descendants are skipped because trashing a
-// Drive folder already trashes its contents.
-func driveIDsToTrash(node *models.TreeNode) []string {
-	if node.Document.DriveFileID != "" {
-		return []string{node.Document.DriveFileID}
+// moveOnDrive puts a published item's Drive file into the Drive folder of
+// localParentID ("" = the workspace folder), creating that folder on Drive
+// if needed.
+func (a *App) moveOnDrive(doc *models.Document, localParentID string) error {
+	client := a.client()
+	if client == nil {
+		return errNotSignedIn
 	}
-	var ids []string
-	for _, child := range node.Children {
-		ids = append(ids, driveIDsToTrash(child)...)
+	ws, err := a.db.GetActiveWorkspace()
+	if err != nil || ws == nil {
+		return fmt.Errorf("no active workspace")
 	}
-	return ids
-}
-
-func (a *App) MoveDocument(id string, newParentID string) error {
-	if _, err := a.getValidatedDoc(id); err != nil {
+	target := ws.DriveFolderID
+	if localParentID != "" {
+		target, err = a.ensureParentFoldersPublished(client, localParentID, ws)
+		if err != nil {
+			return err
+		}
+	}
+	info, err := client.GetFileInfo(doc.DriveFileID)
+	if err != nil {
 		return err
 	}
-	// Validate target parent also belongs to the active workspace
-	if newParentID != "" {
-		if _, err := a.getValidatedDoc(newParentID); err != nil {
-			return fmt.Errorf("cannot move document to a different workspace")
+	for _, p := range info.Parents {
+		if p == target {
+			return nil // already there
 		}
 	}
-	return a.db.MoveDocument(id, newParentID)
+	return client.MoveFile(doc.DriveFileID, target, info.Parents)
 }
 
 // validateDocWorkspace ensures a document belongs to the active workspace.
@@ -825,26 +1104,37 @@ func (a *App) SearchDocuments(query string) ([]models.SearchResult, error) {
 
 // === Sync ===
 
-// TriggerSync pulls published content from Drive (refresh only, no push) and prunes
-// remote deletions. Emits sync:docs-updated with {updatedIds, deletedIds, detachedIds}.
+// TriggerSync pulls published content from Drive (refresh only, no push) and
+// prunes remote deletions. It returns what changed, so the frontend can stay
+// quiet when nothing did, and emits:
+//
+//	sync:docs-updated {updatedIds, deletedIds, detachedIds} when anything changed;
+//	sync:docs-removed {removed, detached} when pages were deleted or detached.
 func (a *App) TriggerSync() (*models.SyncResult, error) {
-	if a.syncMgr == nil {
-		return nil, fmt.Errorf("not signed in")
+	syncMgr := a.syncer()
+	if syncMgr == nil {
+		return nil, errNotSignedIn
 	}
 	ws, err := a.db.GetActiveWorkspace()
 	if err != nil || ws == nil {
 		return nil, fmt.Errorf("no active workspace")
 	}
-	res, syncErr := a.syncMgr.SyncWorkspace(ws)
+	res, syncErr := syncMgr.SyncWorkspace(ws)
 	if syncErr != nil {
-		return nil, syncErr
+		return nil, a.driveErr("refresh from Drive", syncErr)
 	}
 
 	if len(res.UpdatedIDs) > 0 || len(res.DeletedIDs) > 0 || len(res.DetachedIDs) > 0 {
-		a.eventBus.Emit("sync:docs-updated", map[string]any{
+		a.emit("sync:docs-updated", map[string]any{
 			"updatedIds":  res.UpdatedIDs,
 			"deletedIds":  res.DeletedIDs,
 			"detachedIds": res.DetachedIDs,
+		})
+	}
+	if len(res.DeletedIDs) > 0 || len(res.DetachedIDs) > 0 {
+		a.emit("sync:docs-removed", map[string][]string{
+			"removed":  res.DeletedIDs,
+			"detached": res.DetachedIDs,
 		})
 	}
 
@@ -853,65 +1143,71 @@ func (a *App) TriggerSync() (*models.SyncResult, error) {
 
 // CheckRemoteUpdates checks Google Drive read-only for teammate updates and emits collab:remote-updates.
 func (a *App) CheckRemoteUpdates() (*models.RemoteUpdateSummary, error) {
-	if a.syncMgr == nil {
-		return nil, fmt.Errorf("not signed in")
+	syncMgr := a.syncer()
+	if syncMgr == nil {
+		return nil, errNotSignedIn
 	}
 	ws, err := a.db.GetActiveWorkspace()
 	if err != nil || ws == nil {
 		return nil, fmt.Errorf("no active workspace")
 	}
-	summary, err := a.syncMgr.CheckRemoteUpdates(ws)
+	summary, err := syncMgr.CheckRemoteUpdates(ws)
 	if err != nil {
-		return nil, err
+		return nil, a.driveErr("check Drive for updates", err)
 	}
-	a.eventBus.Emit("collab:remote-updates", summary)
+	a.emit("collab:remote-updates", summary)
 	return summary, nil
 }
 
 // PublishDocument pushes a document (and its parent folders) to Google Drive after
 // verifying that no collaborator has pushed a newer version since our last sync.
+// On a conflict it returns *models.PublishConflictError instead of overwriting;
+// the UI then offers ForcePublishDocument, DiscardDraftAndPull or KeepBothVersions.
 func (a *App) PublishDocument(docID string) (*models.Document, error) {
 	return a.publishDocument(docID, false)
 }
 
 // ForcePublishDocument publishes a document to Google Drive, explicitly overwriting
-// any newer remote version after the user has reviewed a conflict.
+// any newer remote version after the user has reviewed a conflict. Drive keeps the
+// replaced text as a revision in version history.
 func (a *App) ForcePublishDocument(docID string) (*models.Document, error) {
 	return a.publishDocument(docID, true)
 }
 
 // DiscardDraftAndPull discards unpublished local edits on a previously published
-// document and pulls the latest version from Google Drive, resetting status to
-// "published", clearing dirty state, and updating DriveModifiedAt.
+// document and pulls the latest version from Google Drive ("Load theirs" after a
+// publish conflict), resetting status to "published", clearing dirty state, and
+// updating DriveModifiedAt.
 func (a *App) DiscardDraftAndPull(docID string) (*models.Document, error) {
-	if a.driveClient == nil {
-		return nil, fmt.Errorf("not signed in")
+	client := a.client()
+	if client == nil {
+		return nil, errNotSignedIn
 	}
 	doc, err := a.getValidatedDoc(docID)
 	if err != nil {
 		return nil, err
 	}
-	if doc.DriveFileID == "" {
-		return nil, fmt.Errorf("document has not been published to Drive yet")
+	if doc.DriveFileID == "" || doc.IsFolder {
+		return nil, fmt.Errorf("ERR_INVALID: This page has no published version to load.")
 	}
 	ws, err := a.db.GetActiveWorkspace()
 	if err != nil || ws == nil {
 		return nil, fmt.Errorf("no active workspace")
 	}
 
-	meta, err := a.driveClient.GetFileMetadata(doc.DriveFileID)
+	info, err := client.GetFileInfo(doc.DriveFileID)
 	if err != nil {
-		return nil, fmt.Errorf("fetch Drive metadata: %w", err)
+		return nil, a.driveErr("load the Drive version", err)
 	}
-	remoteContent, err := a.driveClient.DownloadFile(doc.DriveFileID)
+	remoteContent, err := client.DownloadFile(doc.DriveFileID)
 	if err != nil {
-		return nil, fmt.Errorf("download Drive file: %w", err)
+		return nil, a.driveErr("load the Drive version", err)
 	}
 	remoteContent = drive.RewriteImagePaths(remoteContent, ws.ID)
 
 	title := doc.Title
-	if meta != nil && meta.Name != "" {
-		title = strings.TrimSuffix(meta.Name, ".md")
+	if name := strings.TrimSuffix(info.Name, ".md"); name != "" {
+		title = name
 	}
 
 	if err := a.db.UpdateDocumentFromSync(doc.ID, title, remoteContent); err != nil {
@@ -920,8 +1216,8 @@ func (a *App) DiscardDraftAndPull(docID string) (*models.Document, error) {
 	if err := a.db.SetDocumentStatus(doc.ID, "published"); err != nil {
 		return nil, err
 	}
-	if meta != nil && !meta.ModifiedTime.IsZero() {
-		if err := a.db.SetDriveModifiedAt(doc.ID, meta.ModifiedTime); err != nil {
+	if !info.ModifiedTime.IsZero() {
+		if err := a.db.SetDriveModifiedAt(doc.ID, info.ModifiedTime); err != nil {
 			return nil, err
 		}
 	}
@@ -929,13 +1225,62 @@ func (a *App) DiscardDraftAndPull(docID string) (*models.Document, error) {
 		return nil, err
 	}
 
-	a.eventBus.Emit("tree:changed", map[string]any{"workspaceId": ws.ID})
+	a.emit("tree:changed", map[string]any{"workspaceId": ws.ID})
 	return a.db.GetDocument(docID)
 }
 
+// DiscardLocalChanges is the name main's frontend uses for DiscardDraftAndPull.
+func (a *App) DiscardLocalChanges(docID string) (*models.Document, error) {
+	return a.DiscardDraftAndPull(docID)
+}
+
+// KeepEditBase records that the open page's unsaved edits were based on the
+// Drive version from driveModifiedAt (RFC 3339), after a refresh brought in
+// a newer one underneath them. Publish then reports the conflict instead of
+// silently replacing the newer version. Only moves the timestamp back, and
+// only for drafts.
+func (a *App) KeepEditBase(docID string, driveModifiedAt string) error {
+	doc, err := a.getValidatedDoc(docID)
+	if err != nil {
+		return err
+	}
+	base, err := time.Parse(time.RFC3339Nano, driveModifiedAt)
+	if err != nil {
+		return fmt.Errorf("ERR_INVALID: bad timestamp %q", driveModifiedAt)
+	}
+	if doc.Status != "draft" || doc.DriveModifiedAt == nil || !base.Before(*doc.DriveModifiedAt) {
+		return nil
+	}
+	return a.db.SetDriveModifiedAt(docID, base)
+}
+
+// KeepBothVersions resolves a publish conflict without losing anything: the
+// local text is saved as a new draft page "<title> (my version)" next to the
+// original, and the original takes the version on Drive. Returns the copy.
+func (a *App) KeepBothVersions(docID string) (*models.Document, error) {
+	doc, err := a.getValidatedDoc(docID)
+	if err != nil {
+		return nil, err
+	}
+	copyDoc, err := a.db.CreateDocument(doc.Title+" (my version)", doc.ParentID, doc.WorkspaceID, false)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := a.db.UpdateDocument(copyDoc.ID, copyDoc.Title, doc.Content); err != nil {
+		return nil, err
+	}
+	// The copy exists before the original is touched, so a failure below
+	// loses nothing.
+	if _, err := a.DiscardDraftAndPull(docID); err != nil {
+		return nil, err
+	}
+	return a.db.GetDocument(copyDoc.ID)
+}
+
 func (a *App) publishDocument(docID string, force bool) (*models.Document, error) {
-	if a.driveClient == nil {
-		return nil, fmt.Errorf("not signed in")
+	client := a.client()
+	if client == nil {
+		return nil, errNotSignedIn
 	}
 	doc, err := a.getValidatedDoc(docID)
 	if err != nil {
@@ -946,78 +1291,103 @@ func (a *App) publishDocument(docID string, force bool) (*models.Document, error
 		return nil, fmt.Errorf("no active workspace")
 	}
 
-	// Pre-publish conflict check: ensure we never silently clobber a teammate's newer Drive edit
-	if !force && !doc.IsFolder && doc.DriveFileID != "" && doc.DriveModifiedAt != nil {
-		meta, metaErr := a.driveClient.GetFileMetadata(doc.DriveFileID)
-		if metaErr == nil && meta != nil && !meta.ModifiedTime.IsZero() {
-			if meta.ModifiedTime.Truncate(time.Millisecond).After(doc.DriveModifiedAt.Truncate(time.Millisecond)) {
-				remoteContent, _ := a.driveClient.DownloadFile(doc.DriveFileID)
-				if remoteContent != "" {
-					remoteContent = drive.RewriteImagePaths(remoteContent, ws.ID)
-				}
-				return nil, &models.PublishConflictError{
-					DocumentID:        doc.ID,
-					RemoteModifiedAt:  meta.ModifiedTime,
-					LastModifyingUser: meta.LastModifyingUser,
-					RemoteContent:     remoteContent,
-				}
+	// Pre-publish check, before anything is written to Drive: never silently
+	// clobber a teammate's newer edit, and never write into a file that was
+	// deleted or trashed on Drive (that would hide the edit from everyone).
+	fileID := doc.DriveFileID
+	var remote *drive.FileInfo
+	if !doc.IsFolder && fileID != "" {
+		info, err := client.GetFileInfo(fileID)
+		switch {
+		case err != nil && drive.IsNotFound(err):
+			fileID = "" // deleted on Drive: publish as a new file
+		case err != nil:
+			return nil, a.driveErr("check the Drive file", err)
+		case info.Trashed:
+			fileID = "" // writing into the trash would hide the edit
+		case !force && doc.DriveModifiedAt != nil && drive.RemoteIsNewer(info.ModifiedTime, *doc.DriveModifiedAt):
+			remoteContent, _ := client.DownloadFile(fileID)
+			if remoteContent != "" {
+				remoteContent = drive.RewriteImagePaths(remoteContent, ws.ID)
 			}
+			return nil, &models.PublishConflictError{
+				DocumentID:        doc.ID,
+				RemoteModifiedAt:  info.ModifiedTime,
+				LastModifyingUser: info.ModifiedBy,
+				RemoteContent:     remoteContent,
+			}
+		default:
+			remote = info
 		}
 	}
 
 	// Ensure parent folders exist on Drive (publish ancestors first)
 	driveFolderID := ws.DriveFolderID
 	if doc.ParentID != "" {
-		driveFolderID, err = a.ensureParentFoldersPublished(doc.ParentID, ws)
+		driveFolderID, err = a.ensureParentFoldersPublished(client, doc.ParentID, ws)
 		if err != nil {
-			return nil, fmt.Errorf("publish parent folders: %w", err)
+			return nil, a.driveErr("publish parent folders", err)
 		}
 	}
 
-	targetDriveID := doc.DriveFileID
 	if doc.IsFolder {
-		// Publish folder
-		if targetDriveID == "" {
-			folder, err := a.driveClient.CreateFolder(doc.Title, driveFolderID)
+		if fileID == "" {
+			folder, err := client.CreateFolder(doc.Title, driveFolderID)
 			if err != nil {
-				return nil, fmt.Errorf("create Drive folder: %w", err)
+				return nil, a.driveErr("create Drive folder", err)
 			}
-			targetDriveID = folder.ID
 			a.db.SetDriveFileID(doc.ID, folder.ID)
-		}
-	} else {
-		// Publish document
-		fileName := doc.Title + ".md"
-		if targetDriveID == "" {
-			fileID, err := a.driveClient.CreateFile(fileName, driveFolderID, doc.Content)
-			if err != nil {
-				return nil, fmt.Errorf("create Drive file: %w", err)
-			}
-			targetDriveID = fileID
-			a.db.SetDriveFileID(doc.ID, fileID)
 		} else {
-			if err := a.driveClient.UpdateFile(targetDriveID, fileName, doc.Content); err != nil {
-				return nil, fmt.Errorf("update Drive file: %w", err)
+			// A published folder is only a draft after a rename or move that
+			// could not be pushed; publishing pushes both.
+			if err := client.RenameFile(fileID, doc.Title); err != nil {
+				return nil, a.driveErr("rename Drive folder", err)
+			}
+			if err := a.moveOnDrive(doc, doc.ParentID); err != nil {
+				return nil, a.driveErr("move Drive folder", err)
 			}
 		}
-	}
+		a.db.SetDriveModifiedAt(doc.ID, time.Now().UTC())
+	} else {
+		// The file on Drive gets relative image links (see drive.PortableContent)
+		// so it renders outside this PC.
+		fileName := doc.Title + ".md"
+		driveContent := drive.PortableContent(doc.Content, a.folderDepth(doc))
 
-	// Record Drive's authoritative modifiedTime (falling back to local UTC) to avoid clock-skew conflicts
-	modTime := time.Now().UTC()
-	if targetDriveID != "" {
-		if meta, metaErr := a.driveClient.GetFileMetadata(targetDriveID); metaErr == nil && meta != nil && !meta.ModifiedTime.IsZero() {
-			modTime = meta.ModifiedTime
+		// Finish a move that could not reach Drive earlier.
+		if remote != nil && !containsString(remote.Parents, driveFolderID) {
+			if err := client.MoveFile(fileID, driveFolderID, remote.Parents); err != nil {
+				return nil, a.driveErr("move the Drive file", err)
+			}
 		}
+
+		// Record Drive's own modifiedTime (not the local clock) so the next
+		// conflict check compares like with like.
+		var modified time.Time
+		if fileID == "" {
+			newID, mt, err := client.CreateFile(fileName, driveFolderID, driveContent)
+			if err != nil {
+				return nil, a.driveErr("create Drive file", err)
+			}
+			a.db.SetDriveFileID(doc.ID, newID)
+			modified = mt
+		} else {
+			mt, err := client.UpdateFile(fileID, fileName, driveContent)
+			if err != nil {
+				return nil, a.driveErr("update Drive file", err)
+			}
+			modified = mt
+		}
+		a.db.SetDriveModifiedAt(doc.ID, modified)
 	}
 
 	// Mark as published
 	a.db.SetDocumentStatus(doc.ID, "published")
-	a.db.SetDriveModifiedAt(doc.ID, modTime)
 	a.db.ClearDirty(doc.ID)
 
 	// Upload any images referenced in the content that haven't been synced
 	if !doc.IsFolder {
-		a.publishReferencedImages(doc.Content, ws)
+		a.publishReferencedImages(client, doc.Content, ws)
 	}
 
 	return a.db.GetDocument(docID)
@@ -1025,28 +1395,38 @@ func (a *App) publishDocument(docID string, force bool) (*models.Document, error
 
 // ensureParentFoldersPublished walks up the parent chain and creates any
 // unpublished folders on Drive. Returns the Drive folder ID of the immediate parent.
-func (a *App) ensureParentFoldersPublished(parentID string, ws *models.Workspace) (string, error) {
+func (a *App) ensureParentFoldersPublished(client driveClientAPI, parentID string, ws *models.Workspace) (string, error) {
 	parent, err := a.db.GetDocument(parentID)
 	if err != nil {
 		return ws.DriveFolderID, nil
 	}
 
-	// If parent already has a DriveFileID, use it
+	// If parent already has a DriveFileID, use it. A draft folder has a
+	// rename or a move that has not reached Drive; push both (best effort:
+	// the child can be published either way) and only then mark it
+	// published, or the next refresh would undo the pending move.
 	if parent.DriveFileID != "" {
+		if parent.Status == "draft" {
+			if err := client.RenameFile(parent.DriveFileID, parent.Title); err == nil {
+				if err := a.moveOnDrive(parent, parent.ParentID); err == nil {
+					a.db.SetDocumentStatus(parent.ID, "published")
+				}
+			}
+		}
 		return parent.DriveFileID, nil
 	}
 
 	// Recurse to grandparent first
 	grandparentDriveFolderID := ws.DriveFolderID
 	if parent.ParentID != "" {
-		grandparentDriveFolderID, err = a.ensureParentFoldersPublished(parent.ParentID, ws)
+		grandparentDriveFolderID, err = a.ensureParentFoldersPublished(client, parent.ParentID, ws)
 		if err != nil {
 			return "", err
 		}
 	}
 
 	// Create this folder on Drive
-	folder, err := a.driveClient.CreateFolder(parent.Title, grandparentDriveFolderID)
+	folder, err := client.CreateFolder(parent.Title, grandparentDriveFolderID)
 	if err != nil {
 		return "", err
 	}
@@ -1057,7 +1437,7 @@ func (a *App) ensureParentFoldersPublished(parentID string, ws *models.Workspace
 
 // publishReferencedImages uploads any local-only images to Drive's assets folder.
 // Called during PublishDocument to ensure all embedded images are available on Drive.
-func (a *App) publishReferencedImages(content string, ws *models.Workspace) {
+func (a *App) publishReferencedImages(client driveClientAPI, content string, ws *models.Workspace) {
 	// Upload all unsynced images for this workspace
 	unsynced, err := a.db.GetUnsyncedImages(ws.ID)
 	if err != nil || len(unsynced) == 0 {
@@ -1070,7 +1450,7 @@ func (a *App) publishReferencedImages(content string, ws *models.Workspace) {
 		return
 	}
 
-	assetsFolderID, err := a.driveClient.EnsureFolder(ws.DriveFolderID, "assets")
+	assetsFolderID, err := client.EnsureFolder(ws.DriveFolderID, "assets")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "publishReferencedImages: EnsureFolder error: %v\n", err)
 		return
@@ -1083,7 +1463,7 @@ func (a *App) publishReferencedImages(content string, ws *models.Workspace) {
 			fmt.Fprintf(os.Stderr, "publishReferencedImages: read %s error: %v\n", imgPath, err)
 			continue
 		}
-		driveFileID, err := a.driveClient.UploadBinaryFile(img.Filename, assetsFolderID, data)
+		driveFileID, err := client.UploadBinaryFile(img.Filename, assetsFolderID, data)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "publishReferencedImages: upload %s error: %v\n", img.Filename, err)
 			continue
@@ -1106,26 +1486,25 @@ func (a *App) publishReferencedImages(content string, ws *models.Workspace) {
 	}
 }
 
-// imagePathRe is used by publishReferencedImages to find image refs in content.
-var imagePathRe = regexp.MustCompile(`/images/[a-f0-9][-a-f0-9]*/[^\s)]+`)
-
 func (a *App) GetSyncStatus() (*models.SyncStatus, error) {
-	if a.syncMgr == nil {
+	syncMgr := a.syncer()
+	if syncMgr == nil {
 		return &models.SyncStatus{State: "idle", Message: "Not connected"}, nil
 	}
-	status := a.syncMgr.GetStatus()
+	status := syncMgr.GetStatus()
 	return &status, nil
 }
 
 // === Collaboration ===
 
 func (a *App) ShareWorkspace(workspaceID string, email string, role string) error {
-	if a.driveClient == nil {
-		return fmt.Errorf("not signed in")
+	client := a.client()
+	if client == nil {
+		return errNotSignedIn
 	}
 	// Validate role against allowlist — only "reader" and "writer" are permitted
 	if role != "reader" && role != "writer" {
-		return fmt.Errorf("invalid role %q: must be 'reader' or 'writer'", role)
+		return fmt.Errorf("ERR_INVALID: Choose Viewer or Editor (got %q).", role)
 	}
 	ws, err := a.db.GetActiveWorkspace()
 	if err != nil || ws == nil {
@@ -1135,9 +1514,9 @@ func (a *App) ShareWorkspace(workspaceID string, email string, role string) erro
 		return fmt.Errorf("workspace mismatch")
 	}
 
-	perm, err := a.driveClient.AddPermission(ws.DriveFolderID, email, role)
+	perm, err := client.AddPermission(ws.DriveFolderID, email, role)
 	if err != nil {
-		return err
+		return a.driveErr("share workspace", err)
 	}
 
 	// Cache locally
@@ -1152,6 +1531,7 @@ func (a *App) ShareWorkspace(workspaceID string, email string, role string) erro
 }
 
 func (a *App) GetWorkspaceMembers(workspaceID string) ([]models.WorkspaceMember, error) {
+	client := a.client()
 	// Enforce active workspace boundary — never leak members from other workspaces
 	ws, err := a.db.GetActiveWorkspace()
 	if err != nil || ws == nil {
@@ -1161,13 +1541,14 @@ func (a *App) GetWorkspaceMembers(workspaceID string) ([]models.WorkspaceMember,
 		return nil, fmt.Errorf("workspace mismatch")
 	}
 
-	if a.driveClient == nil {
+	if client == nil {
 		return a.db.GetWorkspaceMembers(workspaceID)
 	}
 
 	// Fetch fresh from Drive and cache
-	perms, err := a.driveClient.ListPermissions(ws.DriveFolderID)
+	perms, err := client.ListPermissions(ws.DriveFolderID)
 	if err != nil {
+		a.driveErr("list members", err) // ends the session if the sign-in expired
 		return a.db.GetWorkspaceMembers(workspaceID)
 	}
 
@@ -1189,8 +1570,9 @@ func (a *App) GetWorkspaceMembers(workspaceID string) ([]models.WorkspaceMember,
 }
 
 func (a *App) RemoveWorkspaceMember(workspaceID string, email string) error {
-	if a.driveClient == nil {
-		return fmt.Errorf("not signed in")
+	client := a.client()
+	if client == nil {
+		return errNotSignedIn
 	}
 
 	// Validate workspace boundary first — prevent cross-workspace permission removal
@@ -1209,8 +1591,8 @@ func (a *App) RemoveWorkspaceMember(workspaceID string, email string) error {
 
 	for _, m := range members {
 		if m.Email == email && m.PermissionID != "" {
-			if err := a.driveClient.RemovePermission(ws.DriveFolderID, m.PermissionID); err != nil {
-				return err
+			if err := client.RemovePermission(ws.DriveFolderID, m.PermissionID); err != nil {
+				return a.driveErr("remove member", err)
 			}
 			break
 		}
@@ -1222,8 +1604,9 @@ func (a *App) RemoveWorkspaceMember(workspaceID string, email string) error {
 // === Version History ===
 
 func (a *App) GetVersionHistory(docID string) ([]models.Revision, error) {
-	if a.driveClient == nil {
-		return nil, fmt.Errorf("not signed in")
+	client := a.client()
+	if client == nil {
+		return nil, errNotSignedIn
 	}
 	doc, err := a.getValidatedDoc(docID)
 	if err != nil {
@@ -1232,12 +1615,14 @@ func (a *App) GetVersionHistory(docID string) ([]models.Revision, error) {
 	if doc.DriveFileID == "" {
 		return nil, fmt.Errorf("document has not been synced to Drive yet")
 	}
-	return a.driveClient.ListRevisions(doc.DriveFileID)
+	revs, err := client.ListRevisions(doc.DriveFileID)
+	return revs, a.driveErr("load version history", err)
 }
 
 func (a *App) PreviewRevision(docID string, revisionID string) (string, error) {
-	if a.driveClient == nil {
-		return "", fmt.Errorf("not signed in")
+	client := a.client()
+	if client == nil {
+		return "", errNotSignedIn
 	}
 	doc, err := a.getValidatedDoc(docID)
 	if err != nil {
@@ -1246,20 +1631,48 @@ func (a *App) PreviewRevision(docID string, revisionID string) (string, error) {
 	if doc.DriveFileID == "" {
 		return "", fmt.Errorf("document has not been synced to Drive yet")
 	}
-	return a.driveClient.DownloadRevision(doc.DriveFileID, revisionID)
+	content, err := client.DownloadRevision(doc.DriveFileID, revisionID)
+	if err != nil {
+		return "", a.driveErr("load version", err)
+	}
+	return drive.LocalizeContent(content, doc.WorkspaceID), nil
 }
 
-func (a *App) RestoreVersion(docID string, revisionID string) (*models.Document, error) {
+// RestoreVersion replaces a page's text with an earlier Drive revision. The
+// text it replaces stays recoverable: if the page is published and up to
+// date, that text is already the newest revision on Drive; if it has
+// unpublished edits, they are first saved as a draft page
+// "<title> (before restore)" next to it. The restored text is a draft until
+// published.
+func (a *App) RestoreVersion(docID string, revisionID string) (*models.RestoreResult, error) {
 	content, err := a.PreviewRevision(docID, revisionID)
 	if err != nil {
 		return nil, err
 	}
-	doc, err := a.db.GetDocument(docID)
+	doc, err := a.getValidatedDoc(docID)
 	if err != nil {
 		return nil, err
 	}
-	// Use the workspace-guarded UpdateDocument instead of a.db.UpdateDocument directly
-	return a.UpdateDocument(docID, doc.Title, content)
+
+	result := &models.RestoreResult{}
+	if doc.Status == "draft" && doc.Content != content {
+		backup, err := a.db.CreateDocument(doc.Title+" (before restore)", doc.ParentID, doc.WorkspaceID, false)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := a.db.UpdateDocument(backup.ID, backup.Title, doc.Content); err != nil {
+			return nil, err
+		}
+		result.BackupID = backup.ID
+		result.BackupTitle = backup.Title
+	}
+
+	updated, err := a.UpdateDocument(docID, doc.Title, content)
+	if err != nil {
+		return nil, err
+	}
+	result.Document = updated
+	return result, nil
 }
 
 // === Export ===
@@ -1315,7 +1728,18 @@ func (a *App) GetSettings() (*models.Settings, error) {
 	return &s, nil
 }
 
+// UpdateSettings stores the user's settings. syncIntervalSecs is how often
+// the open workspace refreshes from Drive: 0 turns it off, anything else is
+// at least 30 seconds.
 func (a *App) UpdateSettings(syncIntervalSecs int, theme string, autoSaveDelaySecs int) (*models.Settings, error) {
+	if syncIntervalSecs < 0 {
+		syncIntervalSecs = 0
+	} else if syncIntervalSecs > 0 && syncIntervalSecs < 30 {
+		syncIntervalSecs = 30
+	}
+	if autoSaveDelaySecs < 1 {
+		autoSaveDelaySecs = 1
+	}
 	s := models.Settings{
 		SyncIntervalSecs:  syncIntervalSecs,
 		Theme:             theme,
@@ -1324,8 +1748,33 @@ func (a *App) UpdateSettings(syncIntervalSecs int, theme string, autoSaveDelaySe
 	if err := a.db.UpdateSettings(s); err != nil {
 		return nil, err
 	}
-	a.eventBus.Emit("settings:changed", s)
+	a.emit("settings:changed", s)
 	return &s, nil
+}
+
+// === UI state ===
+
+// uiKeyRe limits the keys the frontend may read and write to small UI flags
+// (for example a dismissed hint), stored in the settings table as "ui.<key>".
+var uiKeyRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,40}$`)
+
+// GetUIState returns a stored UI flag ("" when unset).
+func (a *App) GetUIState(key string) (string, error) {
+	if !uiKeyRe.MatchString(key) {
+		return "", fmt.Errorf("ERR_INVALID: bad UI state key")
+	}
+	return a.db.GetSetting("ui." + key)
+}
+
+// SetUIState stores a UI flag. Values are capped at 1 KB.
+func (a *App) SetUIState(key, value string) error {
+	if !uiKeyRe.MatchString(key) {
+		return fmt.Errorf("ERR_INVALID: bad UI state key")
+	}
+	if len(value) > 1024 {
+		return fmt.Errorf("ERR_INVALID: UI state value too long")
+	}
+	return a.db.SetSetting("ui."+key, value)
 }
 
 // === Image Upload ===
@@ -1341,39 +1790,17 @@ func (a *App) UploadImage(base64Data string, filename string) (string, error) {
 		return "", err
 	}
 
-	// Sanitize filename: strip path separators, use only the base name
-	safeFilename := filepath.Base(filename)
-	safeFilename = strings.ReplaceAll(safeFilename, "..", "")
-	safeFilename = strings.ReplaceAll(safeFilename, "/", "")
-	safeFilename = strings.ReplaceAll(safeFilename, "\\", "")
-	if safeFilename == "" || safeFilename == "." {
-		safeFilename = "image.png"
-	}
-
-	// Ensure filename has an extension
-	if filepath.Ext(safeFilename) == "" {
-		safeFilename += ".png"
-	}
-
-	// Generate unique filename — avoid doubling the img- prefix when the
-	// editor pastes an already-uploaded image (blob name = "img-foo.jpg").
-	dashName := strings.ReplaceAll(safeFilename, " ", "-")
-	var id string
-	if strings.HasPrefix(dashName, "img-") {
-		id = dashName
-	} else {
-		id = "img-" + dashName
-	}
-	asset, _ := a.db.GetImageAsset(ws.ID, id)
-	if asset != nil {
-		// Already exists, reuse the name
-		return "/images/" + ws.ID + "/" + id, nil
-	}
-
-	// Decode base64
+	// Decode first: the asset id is derived from the bytes, not just the name.
 	data, err := base64.StdEncoding.DecodeString(base64Data)
 	if err != nil {
 		return "", fmt.Errorf("decode image: %w", err)
+	}
+
+	id := imageAssetID(filename, data)
+	asset, _ := a.db.GetImageAsset(ws.ID, id)
+	if asset != nil {
+		// Same name stem + same content already stored — reuse it.
+		return "/images/" + ws.ID + "/" + id, nil
 	}
 
 	// Save to local cache
@@ -1387,7 +1814,7 @@ func (a *App) UploadImage(base64Data string, filename string) (string, error) {
 	}
 
 	localPath := filepath.Join(cacheDir, id)
-	// Verify the resolved path stays inside the cache directory
+	// Verify the resolved path stays strictly inside the cache directory
 	absPath, err := filepath.Abs(localPath)
 	absCacheDir, _ := filepath.Abs(cacheDir)
 	if err != nil || absCacheDir == "" || !strings.HasPrefix(absPath, absCacheDir+string(filepath.Separator)) {
@@ -1419,6 +1846,46 @@ func (a *App) UploadImage(base64Data string, filename string) (string, error) {
 	return "/images/" + ws.ID + "/" + id, nil
 }
 
+var (
+	unsafeImageNameRe = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
+	imageExtRe        = regexp.MustCompile(`^\.[a-z0-9]{1,5}$`)
+)
+
+// imageAssetID builds the stored name for an uploaded image:
+// "img-<stem>-<first 8 hex of sha256(data)>.<ext>".
+//
+// Why content-addressed: ids used to be the filename alone, so two different
+// images with the same name (every pasted screenshot is "image.png", or two
+// "photo.jpg" from different folders) resolved to whichever was stored first.
+// Hashing the bytes keeps the old dedup (same image twice → one file) while
+// making name collisions between different images impossible.
+//
+// The stem is restricted to [A-Za-z0-9._-] because the id ends up inside
+// markdown links and the image-link regexes in internal/drive/images.go,
+// which both break on spaces and ')'.
+// Re-uploading an already-stored image (the editor pastes it back with its
+// blob name "img-foo-1a2b3c4d.png") yields the same id: the img- prefix and
+// a matching hash suffix are stripped before rebuilding.
+func imageAssetID(filename string, data []byte) string {
+	sum := sha256.Sum256(data)
+	hash := hex.EncodeToString(sum[:4])
+
+	base := filepath.Base(strings.ReplaceAll(filename, "\\", "/"))
+	ext := strings.ToLower(filepath.Ext(base))
+	if !imageExtRe.MatchString(ext) {
+		ext = ".png"
+	}
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	stem = unsafeImageNameRe.ReplaceAllString(stem, "-")
+	stem = strings.Trim(strings.ReplaceAll(stem, "..", "."), ".-")
+	stem = strings.TrimPrefix(stem, "img-")
+	stem = strings.TrimSuffix(stem, "-"+hash)
+	if stem == "" {
+		stem = "image"
+	}
+	return "img-" + stem + "-" + hash + ext
+}
+
 // === Debug ===
 
 func (a *App) DumpLogs(logs string) (string, error) {
@@ -1435,6 +1902,30 @@ func (a *App) DumpLogs(logs string) (string, error) {
 }
 
 // Helpers
+
+// folderDepth counts the folders above a document (0 = top level).
+func (a *App) folderDepth(doc *models.Document) int {
+	depth := 0
+	seen := map[string]bool{}
+	for p := doc.ParentID; p != "" && !seen[p] && depth < 100; depth++ {
+		seen[p] = true
+		parent, err := a.db.GetDocument(p)
+		if err != nil {
+			break
+		}
+		p = parent.ParentID
+	}
+	return depth
+}
+
+func containsString(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
 
 func appDataDir() (string, error) {
 	configDir, err := os.UserConfigDir()

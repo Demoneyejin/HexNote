@@ -87,7 +87,7 @@ Open your project in Unreal Editor and navigate to **Edit → Project Settings �
 | Setting | Default | Description |
 | --- | --- | --- |
 | **Workspace Drive Folder ID** (`WorkspaceDriveFolderId`) | *(empty)* | Google Drive folder ID of your team's shared HexNote workspace. Commit `Config/DefaultHexNote.ini` to source control so every teammate binds to the same wiki automatically. |
-| **HexNote Executable Path** (`HexNoteExecutablePath`) | *(auto-detect)* | Optional explicit path to `hexnote.exe`. When blank, the plugin checks beside the plugin, `D:\Drivefluence\build\bin\hexnote.exe`, `%LOCALAPPDATA%\HexNote\hexnote.exe`, and `PATH`. |
+| **HexNote Executable Path** (`HexNoteExecutablePath`) | *(auto-detect)* | Optional explicit path to `hexnote.exe` (absolute, or relative to the engine binaries folder, which is how the file picker saves it). When set, only this path is used; if it is missing the plugin logs a warning and reports it instead of falling back to another exe. When blank, the plugin checks `Binaries/Win64` beside the plugin, `%LOCALAPPDATA%\HexNote\hexnote.exe`, and `PATH`. |
 | **Auto-Start HexNote Daemon** (`AutoStartDaemon`) | `true` | Automatically launches `hexnote.exe --headless` in the background when the HexNote panel opens. |
 | **Show Backlinks in Context Menus** (`bShowBacklinksInContextMenu`) | `true` | Queries HexNote for pages referencing the selected Asset, Actor, or Blueprint Graph Node inside editor right-click menus. |
 
@@ -265,7 +265,7 @@ Add `.cursor/mcp.json` in your project root (or global `~/.cursor/mcp.json`):
 ## 7. Troubleshooting
 
 - **HexNote panel in UE shows "Daemon not running"**:
-  - Verify `hexnote.exe` exists at **Project Settings → Plugins → HexNote → HexNote Executable Path** (or `D:\Drivefluence\build\bin\hexnote.exe`).
+  - Verify `hexnote.exe` exists at **Project Settings → Plugins → HexNote → HexNote Executable Path**, and that it is a build of the `HexNoteUE` branch. Older builds ignore `--headless`, so the panel times out waiting for the daemon.
   - Check `%APPDATA%\HexNote\server.json`; if a crashed process left a stale file behind, restarting HexNote replaces it automatically.
 - **MCP tools report Unreal Editor is offline**:
   - Make sure Unreal Editor is open with the `HexNote` plugin enabled (check **Edit → Plugins → Documentation → HexNote**).

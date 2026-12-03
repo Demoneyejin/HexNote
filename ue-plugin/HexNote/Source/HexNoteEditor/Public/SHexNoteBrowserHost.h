@@ -71,4 +71,6 @@ private:
 	bool bShowFallback = true;
 	bool bIsConnecting = true;
 	bool bIsDragOver = false;
+	/** False when CEF could not be loaded; the panel then explains instead of waiting forever. */
+	bool bWebModuleAvailable = true;
 };

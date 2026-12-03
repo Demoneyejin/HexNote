@@ -37,6 +37,16 @@ func (m *mockDriveSyncClient) DownloadBinaryData(fileID string) ([]byte, error) 
 	return []byte("png"), nil
 }
 
+// GetFileInfo reports every folder as readable and not trashed, so files
+// missing from a listing count as remote deletions.
+func (m *mockDriveSyncClient) GetFileInfo(fileID string) (*FileInfo, error) {
+	return &FileInfo{Name: fileID}, nil
+}
+
+func (m *mockDriveSyncClient) TrashFile(fileID string) error {
+	return nil
+}
+
 func TestSyncWorkspacePullPruneAndPreserveDrafts(t *testing.T) {
 	dir := t.TempDir()
 	db, err := storage.NewDatabase(dir)
@@ -167,4 +177,65 @@ func TestSyncWorkspacePullPruneAndPreserveDrafts(t *testing.T) {
 		t.Errorf("Keep.md should remain intact after failed sync, got %+v err=%v", keepDoc, err)
 	}
 	_ = time.Now()
+}
+
+// A teammate deleting a published folder must report every page in it, not
+// just the folder: open editors and the MCP sync_pull tool match on page IDs.
+func TestSyncWorkspaceDeletedFolderReportsChildren(t *testing.T) {
+	dir := t.TempDir()
+	db, err := storage.NewDatabase(dir)
+	if err != nil {
+		t.Fatalf("NewDatabase: %v", err)
+	}
+	defer db.Close()
+
+	ws, err := db.CreateWorkspace("Team Wiki", "drive-root")
+	if err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	t1 := "2026-12-01T10:00:00.000Z"
+	mock := &mockDriveSyncClient{
+		folders: map[string][]*googledrive.File{
+			"drive-root": {
+				{Id: "dir", Name: "Dir", MimeType: "application/vnd.google-apps.folder", ModifiedTime: t1},
+			},
+			"dir": {
+				{Id: "child", Name: "Child.md", MimeType: "text/markdown", ModifiedTime: t1},
+				{Id: "sub", Name: "Sub", MimeType: "application/vnd.google-apps.folder", ModifiedTime: t1},
+			},
+			"sub": {
+				{Id: "grandchild", Name: "Grand.md", MimeType: "text/markdown", ModifiedTime: t1},
+			},
+		},
+		contents: map[string]string{"child": "c", "grandchild": "g"},
+	}
+	sm := NewSyncManager(mock, db, dir)
+	if _, err := sm.SyncWorkspace(ws); err != nil {
+		t.Fatalf("initial SyncWorkspace: %v", err)
+	}
+	want := map[string]bool{}
+	for _, fid := range []string{"dir", "child", "sub", "grandchild"} {
+		d, _ := db.GetDocumentByDriveFileID(ws.ID, fid)
+		if d == nil {
+			t.Fatalf("expected %s to be pulled", fid)
+		}
+		want[d.ID] = true
+	}
+
+	mock.folders["drive-root"] = []*googledrive.File{}
+	res, err := sm.SyncWorkspace(ws)
+	if err != nil {
+		t.Fatalf("second SyncWorkspace: %v", err)
+	}
+	if len(res.DeletedIDs) != len(want) {
+		t.Fatalf("DeletedIDs = %v, want all %d pages of the subtree", res.DeletedIDs, len(want))
+	}
+	for _, id := range res.DeletedIDs {
+		if !want[id] {
+			t.Errorf("unexpected deleted ID %s", id)
+		}
+		if d, _ := db.GetDocument(id); d != nil {
+			t.Errorf("page %s still in DB", id)
+		}
+	}
 }

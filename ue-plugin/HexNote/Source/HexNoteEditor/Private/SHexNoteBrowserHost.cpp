@@ -14,6 +14,7 @@
 #include "Misc/PackageName.h"
 #include "Modules/ModuleManager.h"
 #include "SWebBrowser.h"
+#include "WebBrowserModule.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
 #include "Styling/AppStyle.h"
@@ -43,6 +44,14 @@ void SHexNoteBrowserHost::Construct(const FArguments& InArgs)
 
 	// Create GC-safe bridge UObject held by TStrongObjectPtr for the widget's lifetime
 	WebBridge.Reset(NewObject<UHexNoteWebBridge>(GetTransientPackage()));
+
+	// SWebBrowserView only creates its CEF window if the WebBrowser module is
+	// ALREADY loaded (it checks IWebBrowserModule::IsAvailable() and does not
+	// force a load, expecting the WebBrowserWidget plugin to have done so). Linking
+	// against the module doesn't run its StartupModule, so without this the widget
+	// is built with no browser window, LoadURL is a silent no-op and the panel
+	// sits on "Loading HexNote UI..." forever. Same call WebBrowserWidgetModule makes.
+	bWebModuleAvailable = IWebBrowserModule::Get().IsWebModuleAvailable();
 
 	SAssignNew(WebBrowser, SWebBrowser)
 		.InitialURL(TEXT("about:blank"))
@@ -257,6 +266,14 @@ void SHexNoteBrowserHost::ConnectAndLoad()
 		bIsConnecting = false;
 		bShowFallback = true;
 		StatusMessage = TEXT("HexNoteEditor module is not initialized.");
+		return;
+	}
+
+	if (!bWebModuleAvailable)
+	{
+		bIsConnecting = false;
+		bShowFallback = true;
+		StatusMessage = TEXT("Unreal's embedded web browser (CEF) is not available in this editor, so HexNote can't be shown here. Check the Output Log (LogWebBrowser) for why CEF failed to load.");
 		return;
 	}
 

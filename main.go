@@ -31,10 +31,10 @@ import (
 var assets embed.FS
 
 // makeImageMiddleware creates an image-serving middleware that:
-// 1. Serves images from the local cache if available
-// 2. Falls back to downloading from Google Drive if the local file is missing
-//    (happens after publish cleans up local copies)
-// 3. Re-caches the downloaded file for future requests
+//  1. Serves images from the local cache if available
+//  2. Falls back to downloading from Google Drive if the local file is missing
+//     (happens after publish cleans up local copies)
+//  3. Re-caches the downloaded file for future requests
 func makeImageMiddleware(app *App) assetserver.Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

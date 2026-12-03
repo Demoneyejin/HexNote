@@ -16,11 +16,12 @@ var ErrBadRPCArgs = errors.New("invalid RPC arguments")
 // allowedRPCMethods strictly enumerates the App methods callable over POST /api/rpc/{Method}.
 var allowedRPCMethods = map[string]bool{
 	// Auth
-	"GetAuthStatus":     true,
-	"ImportCredentials": true,
-	"StartOAuthFlow":    true,
-	"OnAuthComplete":    true,
-	"SignOut":           true,
+	"GetAuthStatus":         true,
+	"ImportCredentials":     true,
+	"UseBundledCredentials": true,
+	"StartOAuthFlow":        true,
+	"OnAuthComplete":        true,
+	"SignOut":               true,
 
 	// Workspaces
 	"GetWorkspaces":               true,
@@ -44,11 +45,13 @@ var allowedRPCMethods = map[string]bool{
 	"GetDocumentWithHash":       true,
 	"ResolveDocument":           true,
 	"UpdateDocument":            true,
+	"RenameDocument":            true,
 	"UpdateDocumentExternal":    true,
 	"PatchSection":              true,
 	"AppendToDocument":          true,
 	"DeleteDocument":            true,
 	"MoveDocument":              true,
+	"MoveDocumentTo":            true,
 	"GetDocumentTree":           true,
 
 	// UE Backlinks & Bridge helpers
@@ -74,6 +77,9 @@ var allowedRPCMethods = map[string]bool{
 	"PublishDocument":       true,
 	"ForcePublishDocument":  true,
 	"DiscardDraftAndPull":   true,
+	"DiscardLocalChanges":   true,
+	"KeepEditBase":          true,
+	"KeepBothVersions":      true,
 	"GetSyncStatus":         true,
 	"ShareWorkspace":        true,
 	"GetWorkspaceMembers":   true,
@@ -89,6 +95,8 @@ var allowedRPCMethods = map[string]bool{
 	"ExportWorkspaceToDir": true,
 	"GetSettings":          true,
 	"UpdateSettings":       true,
+	"GetUIState":           true,
+	"SetUIState":           true,
 	"UploadImage":          true,
 	"DumpLogs":             true,
 }

@@ -23,7 +23,7 @@ public:
 	UPROPERTY(Config, EditAnywhere, Category = "Workspace", meta = (DisplayName = "Workspace Drive Folder ID"))
 	FString WorkspaceDriveFolderId;
 
-	/** Optional explicit path to hexnote.exe. Leave empty to auto-detect beside plugin, D:\Drivefluence\build\bin\hexnote.exe, %LOCALAPPDATA%\HexNote\hexnote.exe, or PATH. */
+	/** Optional explicit path to hexnote.exe (absolute, or relative to the engine binaries dir as the file picker saves it). When set, only this path is used. Leave empty to auto-detect beside the plugin (Binaries/Win64), %LOCALAPPDATA%\HexNote\hexnote.exe, or PATH. */
 	UPROPERTY(Config, EditAnywhere, Category = "Daemon", meta = (DisplayName = "HexNote Executable Path", FilePathFilter = "Executable (*.exe)|*.exe"))
 	FFilePath HexNoteExecutablePath;
 

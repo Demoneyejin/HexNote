@@ -14,16 +14,23 @@
     var activeWorkspace = null;
     var autoSaveDelay = 2000;
     var selectedRevisionId = null;
-    var lastKnownContent = '';  // tracks the last content loaded/saved to DB — prevents auto-save from re-dirtying unchanged docs
-    var lastKnownTitle = '';    // same, for the title — a title-only edit must still count as a change
-    var isApplyingExternalUpdate = false;
-    var pendingExternalUpdate = null;
-    var pendingConflict = null;
+    var refreshToolbar = function () {}; // set by buildEditorToolbar
+    var lastKnownContent = '';  // serializer output for the last content loaded/saved — prevents auto-save from re-dirtying unchanged docs
+    var lastKnownTitle = '';    // title as last loaded/saved — a title-only edit must still reach the backend
+    var currentDocMeta = null;  // { status, driveFileId } of the open page, for the status line
+    var saveState = 'saved';    // 'saved' | 'unsaved' | 'saving' | 'error'
+    var draftHintDismissed = true; // loaded from UI state at startup
+    var syncIntervalSecs = 120;  // auto-refresh period; 0 = off
+    var refreshTimer = null;
+    var lastRefreshAt = 0;
+    var refreshInFlight = null;  // promise of the running refresh, if any
+    var isApplyingExternalUpdate = false; // true while applyDocToEditor swaps content in (suppresses auto-save)
+    var pendingExternalUpdate = null;     // AI/external edit held back while the user has unsaved typing
+    var pendingConflict = null;           // { docId, who, info } while the publish-conflict modal is open
     var pendingUEJoinFolder = null;
     var startupRoutingHandled = false;
     var remoteCheckTimer = null;
     var currentThemeSetting = 'system';
-
     // === View Management ===
     var ALL_VIEWS = ['view-credentials', 'view-signin', 'view-path-choice', 'view-workspaces', 'view-onboarding', 'view-join', 'view-editor'];
 
@@ -46,21 +53,223 @@
     }
 
     // === Toast Notification System ===
-    function showToast(message, type, durationMs) {
+    // showToast shows a transient message. action, if given, adds a button:
+    // { label: 'Retry', run: function () { ... } }.
+    function showToast(message, type, durationMs, action) {
         type = type || 'info';
-        durationMs = durationMs || 4000;
+        durationMs = durationMs || (action ? 8000 : 4000);
         var container = document.getElementById('toast-container');
         if (!container) return;
         var toast = document.createElement('div');
         toast.className = 'toast toast-' + type;
-        toast.textContent = message;
-        container.appendChild(toast);
-        requestAnimationFrame(function () { toast.classList.add('toast-visible'); });
-        setTimeout(function () {
+        var text = document.createElement('span');
+        text.className = 'toast-text';
+        text.textContent = message;
+        toast.appendChild(text);
+        function dismiss() {
             toast.classList.remove('toast-visible');
             toast.addEventListener('transitionend', function () { toast.remove(); });
             setTimeout(function () { if (toast.parentNode) toast.remove(); }, 400);
-        }, durationMs);
+        }
+        if (action) {
+            var btn = document.createElement('button');
+            btn.className = 'toast-action';
+            btn.textContent = action.label;
+            btn.addEventListener('click', function () { dismiss(); action.run(); });
+            toast.appendChild(btn);
+        }
+        container.appendChild(toast);
+        requestAnimationFrame(function () { toast.classList.add('toast-visible'); });
+        setTimeout(dismiss, durationMs);
+    }
+
+    // === Errors ===
+    // The Go side prefixes errors with a stable code (see the Errors section
+    // in app.go). describeError turns one into a sentence and, where it
+    // helps, an action. The raw detail goes to the console.
+    function errorMessage(e) {
+        return (e && e.message) || String(e == null ? '' : e);
+    }
+
+    function errorCode(e) {
+        var m = /^(ERR_[A-Z]+):/.exec(errorMessage(e));
+        return m ? m[1] : null;
+    }
+
+    // what: short verb phrase for the failed action ("publish", "refresh").
+    // retry: optional function offered as a Retry action when offline.
+    function describeError(e, what, retry) {
+        var code = errorCode(e);
+        var lead = what ? 'Couldn\u2019t ' + what + '. ' : '';
+        switch (code) {
+            case 'ERR_OFFLINE':
+                return {
+                    code: code,
+                    text: lead + 'Google Drive can\u2019t be reached. Check your connection; your work is saved on this PC.',
+                    action: retry ? { label: 'Retry', run: retry } : null,
+                };
+            case 'ERR_AUTH':
+                return {
+                    code: code,
+                    text: lead + 'Your Google sign-in expired.',
+                    action: { label: 'Sign in again', run: async function () { await leaveEditor(); showSigninView(''); } },
+                };
+            case 'ERR_FORBIDDEN':
+                return {
+                    code: code,
+                    text: lead + 'You don\u2019t have permission to change this on Google Drive. Ask the folder owner for edit access.',
+                    action: activeWorkspace && activeWorkspace.driveFolderUrl
+                        ? { label: 'Open folder in Drive', run: openWorkspaceInDrive }
+                        : null,
+                };
+            case 'ERR_NOTFOUND':
+                return {
+                    code: code,
+                    text: lead + 'It no longer exists on Google Drive, or it isn\u2019t shared with you.',
+                    action: currentView() === 'view-editor' ? { label: 'Refresh', run: function () { triggerSync(); } } : null,
+                };
+            case 'ERR_CONFLICT':
+                return { code: code, text: lead + 'Someone else changed this page on Drive.', action: null };
+            case 'ERR_INVALID':
+                return { code: code, text: errorMessage(e).replace(/^ERR_INVALID:\s*/, ''), action: null };
+        }
+        return { code: null, text: lead + 'Something went wrong. Try again in a moment.', action: retry ? { label: 'Retry', run: retry } : null };
+    }
+
+    // showError reports a failed action in a toast.
+    function showError(what, e, retry) {
+        console.error('[' + (what || 'error') + ']', errorMessage(e));
+        var d = describeError(e, what, retry);
+        // An expired sign-in already switched to the sign-in view.
+        if (d.code === 'ERR_AUTH' && currentView() === 'view-signin') return;
+        showToast(d.text, d.code === 'ERR_OFFLINE' ? 'warning' : 'error', null, d.action);
+    }
+
+    function currentView() {
+        for (var i = 0; i < ALL_VIEWS.length; i++) {
+            var el = document.getElementById(ALL_VIEWS[i]);
+            if (el && !el.classList.contains('hidden')) return ALL_VIEWS[i];
+        }
+        return null;
+    }
+
+    function openWorkspaceInDrive() {
+        if (activeWorkspace && activeWorkspace.driveFolderUrl) {
+            window.HexAPI.openExternalURL(activeWorkspace.driveFolderUrl);
+        }
+    }
+
+    // === Keyboard shortcuts ===
+    var isMac = /Mac|iPhone|iPad/.test(navigator.platform || '');
+
+    // shortcutLabel turns 'Mod+Shift+P' into 'Ctrl+Shift+P' (or ⌘⇧P on a Mac).
+    function shortcutLabel(keys) {
+        if (!isMac) return keys.replace('Mod', 'Ctrl');
+        return keys.replace('Mod+', '\u2318').replace('Shift+', '\u21E7').replace('Alt+', '\u2325');
+    }
+
+    // === Confirmation sheet ===
+    // askChoice shows an in-app sheet and resolves with the chosen value, or
+    // null when dismissed (Esc, Cancel, or a click on the backdrop).
+    //   opts.title, opts.body: text (never HTML)
+    //   opts.choices: [{ label, value, kind: 'danger'|'primary'|'secondary', id }]
+    //   opts.cancelLabel: label of the Cancel button (default 'Cancel')
+    // The Cancel button is focused first, so Enter never confirms a destructive
+    // action by accident.
+    var sheetResolve = null;
+
+    function askChoice(opts) {
+        var sheet = document.getElementById('confirm-sheet');
+        var actions = document.getElementById('confirm-actions');
+        if (sheetResolve) closeSheet(null);
+        document.getElementById('confirm-title').textContent = opts.title || '';
+        document.getElementById('confirm-body').textContent = opts.body || '';
+        actions.innerHTML = '';
+
+        // Optional single-line text field (askText).
+        var field = document.getElementById('confirm-field');
+        var input = document.getElementById('confirm-input');
+        field.classList.toggle('hidden', !opts.input);
+        if (opts.input) {
+            document.getElementById('confirm-input-label').textContent = opts.input.label || '';
+            input.value = opts.input.value || '';
+            input.placeholder = opts.input.placeholder || '';
+        }
+
+        var cancel = document.createElement('button');
+        cancel.id = 'confirm-cancel';
+        cancel.className = 'btn-secondary';
+        cancel.textContent = opts.cancelLabel || 'Cancel';
+        cancel.addEventListener('click', function () { closeSheet(null); });
+        actions.appendChild(cancel);
+
+        (opts.choices || []).forEach(function (c) {
+            var b = document.createElement('button');
+            if (c.id) b.id = c.id;
+            b.className = c.kind === 'danger' ? 'btn-danger' : (c.kind === 'secondary' ? 'btn-secondary' : 'btn-primary');
+            b.textContent = c.label;
+            b.dataset.value = c.value;
+            b.addEventListener('click', function () { closeSheet(c.value); });
+            actions.appendChild(b);
+        });
+
+        sheetReturnFocus = document.activeElement;
+        sheet.classList.remove('hidden');
+        if (opts.input) { input.focus(); input.select(); } else cancel.focus();
+        return new Promise(function (resolve) { sheetResolve = resolve; });
+    }
+
+    var sheetReturnFocus = null;
+
+    function closeSheet(value) {
+        document.getElementById('confirm-sheet').classList.add('hidden');
+        var resolve = sheetResolve;
+        sheetResolve = null;
+        if (sheetReturnFocus && sheetReturnFocus.focus && document.body.contains(sheetReturnFocus)) {
+            try { sheetReturnFocus.focus(); } catch (e) { /* ignore */ }
+        }
+        sheetReturnFocus = null;
+        if (resolve) resolve(value);
+    }
+
+    // askConfirm is a yes/no sheet: resolves true only when confirmed.
+    async function askConfirm(title, body, confirmLabel, danger) {
+        var v = await askChoice({
+            title: title,
+            body: body,
+            choices: [{ id: 'confirm-ok', label: confirmLabel || 'OK', value: 'ok', kind: danger ? 'danger' : 'primary' }],
+        });
+        return v === 'ok';
+    }
+
+    // askText shows the sheet with a text field. Resolves with
+    // { choice, text } or null when dismissed. Enter in the field picks
+    // the first 'primary' choice.
+    async function askText(opts) {
+        var choice = await askChoice(Object.assign({}, opts, { input: { label: opts.label, value: opts.value, placeholder: opts.placeholder } }));
+        if (choice === null) return null;
+        return { choice: choice, text: document.getElementById('confirm-input').value };
+    }
+
+    function bindSheetEvents() {
+        var sheet = document.getElementById('confirm-sheet');
+        document.getElementById('confirm-input').addEventListener('keydown', function (e) {
+            if (e.key !== 'Enter') return;
+            e.preventDefault();
+            var primary = document.querySelector('#confirm-actions .btn-primary');
+            if (primary) primary.click();
+        });
+        sheet.addEventListener('mousedown', function (e) {
+            if (e.target === sheet) closeSheet(null);
+        });
+        // Capture phase so Esc closes the sheet before anything else sees it.
+        document.addEventListener('keydown', function (e) {
+            if (e.key === 'Escape' && sheetResolve) {
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                closeSheet(null);
+            }
+        }, true);
     }
 
     // === CEF-Safe Prompt & Confirm Modals (window.prompt/confirm can be blocked in UE CEF) ===
@@ -121,10 +330,6 @@
         return openPromptModal({ title: title, defaultValue: defaultValue, placeholder: placeholder, isInput: true, okLabel: 'Save' });
     }
 
-    function showConfirmModal(title, message, okLabel, danger) {
-        return openPromptModal({ title: title, message: message, isInput: false, okLabel: okLabel || 'Confirm', danger: !!danger });
-    }
-
     function bindPromptModalEvents() {
         var modal = document.getElementById('hex-prompt-modal');
         var inputEl = document.getElementById('hex-prompt-input');
@@ -141,6 +346,7 @@
             if (modal.classList.contains('hidden')) return;
             if (e.key === 'Escape') {
                 e.preventDefault();
+                e.stopPropagation(); // only this prompt closes, not the dialog under it
                 if (activePromptResolver) activePromptResolver(false);
             } else if (e.key === 'Enter' && document.activeElement === inputEl) {
                 e.preventDefault();
@@ -205,8 +411,22 @@
         setSidebarDrawerOpen(!layout.classList.contains('sidebar-open'));
     }
 
+    // Same breakpoint as the CSS drawer rules (@media (max-width: 760px)), for
+    // the desktop window and the Unreal pane alike: a wide UE tab gets the
+    // desktop layout with a docked sidebar.
+    var NARROW_DRAWER_QUERY = window.matchMedia ? window.matchMedia('(max-width: 760px)') : null;
+
     function isNarrowDrawerMode() {
-        return document.body.classList.contains('embed-ue') || window.innerWidth <= 760;
+        return NARROW_DRAWER_QUERY ? NARROW_DRAWER_QUERY.matches : window.innerWidth <= 760;
+    }
+
+    if (NARROW_DRAWER_QUERY) {
+        NARROW_DRAWER_QUERY.addEventListener('change', function () {
+            // Widening past the breakpoint docks the sidebar, so drop the drawer
+            // state (and its backdrop); narrowing re-checks for an empty pane.
+            if (!isNarrowDrawerMode()) setSidebarDrawerOpen(false);
+            else updateEmptyState();
+        });
     }
 
     // === Boot (Dual-Host via HexAPI.ready) ===
@@ -236,12 +456,27 @@
                 if (settings.autoSaveDelaySecs > 0) {
                     autoSaveDelay = settings.autoSaveDelaySecs * 1000;
                 }
+                if (typeof settings.syncIntervalSecs === 'number') syncIntervalSecs = settings.syncIntervalSecs;
             } else {
                 applyTheme('system');
             }
         } catch (e) {
+            // Settings are not critical for boot.
             applyTheme('system');
         }
+        scheduleAutoRefresh();
+        // Coming back to the window is when a teammate's changes matter most.
+        window.addEventListener('focus', function () { autoRefresh('focus'); });
+
+        try {
+            draftHintDismissed = (await window.HexAPI.call('GetUIState', 'draft-hint-dismissed')) === '1';
+        } catch (e) { draftHintDismissed = false; }
+
+        try {
+            var savedZoom = parseFloat(await window.HexAPI.call('GetUIState', TEXT_ZOOM_KEY));
+            if (savedZoom) applyTextZoom(savedZoom, false);
+        } catch (e) { /* default size */ }
+        bindTextZoom();
 
         updateEditorDarkMode();
         await routeToCorrectView();
@@ -250,18 +485,21 @@
     async function routeToCorrectView() {
         try {
             var status = await window.HexAPI.call('GetAuthStatus');
+            authStatus = status;
+            applyModeCopy();
 
             if (!status.hasCredentials) {
-                showView('view-credentials');
+                showCredentialsView(false);
                 return;
             }
             if (!status.isSignedIn) {
-                showView('view-signin');
+                showSigninView(status.sessionExpired ? SESSION_EXPIRED_TEXT : '');
                 return;
             }
 
             // Signed in — show user email everywhere
             var email = status.userEmail || '';
+            document.getElementById('settings-account-email').textContent = email || 'Signed in';
             document.getElementById('user-email-display').textContent = email;
             document.querySelectorAll('.user-badge').forEach(function (el) {
                 el.textContent = email;
@@ -413,17 +651,93 @@
             }
             try {
                 await window.HexAPI.call('ImportCredentials', json);
-                showView('view-signin');
+                document.getElementById('credentials-json').value = '';
+                // Same client as before keeps the sign-in; a new one needs a sign-in.
+                await routeToCorrectView();
             } catch (e) {
-                errEl.textContent = 'Error: ' + (e.message || e);
+                errEl.textContent = describeError(e).text;
                 errEl.classList.remove('hidden');
             }
         });
+
+        document.getElementById('btn-credentials-back').addEventListener('click', routeToCorrectView);
+        document.getElementById('btn-use-bundled-from-creds').addEventListener('click', switchToBuiltIn);
 
         document.getElementById('link-gcp').addEventListener('click', function (e) {
             e.preventDefault();
             window.HexAPI.openExternalURL('https://console.cloud.google.com/apis/credentials');
         });
+    }
+
+    var SESSION_EXPIRED_TEXT = 'Your Google sign-in expired. Sign in again to continue. Pages saved on this PC are safe.';
+    var authStatus = null;
+
+    // showCredentialsView opens the paste-your-credentials screen. canGoBack
+    // shows a Back link when credentials already exist (changing them).
+    function showCredentialsView(canGoBack) {
+        var bundled = !!(authStatus && authStatus.bundledAvailable);
+        document.getElementById('credentials-error').classList.add('hidden');
+        document.getElementById('btn-credentials-back').classList.toggle('hidden', !canGoBack);
+        // With a built-in sign-in available, this screen is the optional
+        // bring-your-own-credentials path.
+        document.getElementById('credentials-heading').textContent = bundled ? 'Use your own Google Cloud credentials' : 'Welcome! One-time Setup';
+        document.getElementById('credentials-intro').classList.toggle('hidden', bundled);
+        document.getElementById('credentials-own-intro').classList.toggle('hidden', !bundled);
+        document.getElementById('btn-use-bundled-from-creds').classList.toggle('hidden', !bundled || usesBuiltInSignIn());
+        showView('view-credentials');
+    }
+
+    // usesBuiltInSignIn: signed in (or about to) through HexNote's own Google
+    // client rather than credentials the user pasted. Both get the same
+    // Drive access; only the wording and the switch links differ.
+    function usesBuiltInSignIn() {
+        return !!(authStatus && authStatus.mode === 'builtin');
+    }
+
+    // applyModeCopy adjusts the wording that depends on which sign-in is used.
+    function applyModeCopy() {
+        var builtIn = usesBuiltInSignIn();
+        var bundled = !!(authStatus && authStatus.bundledAvailable);
+        document.getElementById('signin-heading').textContent = builtIn ? 'Sign in with Google' : 'Sign in to Google';
+        document.getElementById('signin-desc').textContent = builtIn
+            ? 'HexNote keeps your pages in a Google Drive folder you choose, so your team can work in it together. A browser window will open for you to sign in.'
+            : 'Click below to authenticate with your Google account. A browser window will open.';
+        document.getElementById('btn-custom-credentials').textContent = builtIn ? 'Use your own Google Cloud credentials instead' : 'Change Google Cloud credentials';
+        document.getElementById('btn-use-bundled').classList.toggle('hidden', builtIn || !bundled);
+        document.getElementById('settings-account-mode').textContent = builtIn
+            ? 'Signed in with HexNote\u2019s Google sign-in.'
+            : (authStatus && authStatus.mode === 'own-key' ? 'Signed in through your own Google Cloud project.' : '');
+        document.getElementById('btn-settings-credentials').textContent = builtIn ? 'Use your own Google Cloud credentials' : 'Change Google Cloud credentials';
+    }
+
+    async function switchToBuiltIn() {
+        try {
+            await window.HexAPI.call('UseBundledCredentials');
+            await routeToCorrectView();
+        } catch (e) {
+            showError('switch to HexNote\u2019s sign-in', e);
+        }
+    }
+
+    // showSigninView opens the sign-in screen, optionally with a notice
+    // explaining why (for example an expired sign-in).
+    function showSigninView(notice) {
+        var noticeEl = document.getElementById('signin-notice');
+        noticeEl.textContent = notice || '';
+        noticeEl.classList.toggle('hidden', !notice);
+        document.getElementById('signin-waiting').classList.add('hidden');
+        document.getElementById('signin-error').classList.add('hidden');
+        showView('view-signin');
+    }
+
+    // leaveEditor saves the open page and closes it and any modal, before
+    // switching to a screen outside the workspace (sign-in, credentials).
+    async function leaveEditor() {
+        if (currentDocId) {
+            try { await saveNow(); } catch (e) { /* saving is local; keep going */ }
+        }
+        currentDocId = null;
+        document.querySelectorAll('.modal-overlay').forEach(function (m) { m.classList.add('hidden'); });
     }
 
     // === Sign In View ===
@@ -437,22 +751,34 @@
             try {
                 await window.HexAPI.call('StartOAuthFlow');
             } catch (e) {
-                errEl.textContent = 'Error: ' + (e.message || e);
+                errEl.textContent = describeError(e, 'start the sign-in').text;
                 errEl.classList.remove('hidden');
                 waitEl.classList.add('hidden');
             }
         });
 
+        // Optional: use your own Google Cloud OAuth client
         document.getElementById('btn-custom-credentials').addEventListener('click', function () {
-            showView('view-credentials');
+            showCredentialsView(true);
         });
+        document.getElementById('btn-use-bundled').addEventListener('click', switchToBuiltIn);
     }
 
     // === Backend Real-Time Events (Wails EventsOn + WebSocket via HexAPI.on) ===
+    // Every backend event goes through HexAPI.on so the same handlers run in
+    // the Wails window and in the Unreal pane (HTTP + WebSocket to the daemon).
     function bindBackendEvents() {
         window.HexAPI.on('auth:complete', async function () {
             await window.HexAPI.call('OnAuthComplete');
             await routeToCorrectView();
+        });
+
+        // Google rejected the saved sign-in (revoked, or expired after 7 days
+        // while the consent screen is in Testing). Keep local work, then ask
+        // the user to sign in again.
+        window.HexAPI.on('auth:expired', async function () {
+            await leaveEditor();
+            showSigninView(SESSION_EXPIRED_TEXT);
         });
 
         window.HexAPI.on('auth:error', function (msg) {
@@ -471,50 +797,68 @@
         window.HexAPI.on('settings:changed', function (s) {
             if (s && s.theme) applyTheme(s.theme);
             if (s && s.autoSaveDelaySecs > 0) autoSaveDelay = s.autoSaveDelaySecs * 1000;
+            if (s && typeof s.syncIntervalSecs === 'number') { syncIntervalSecs = s.syncIntervalSecs; scheduleAutoRefresh(); }
         });
 
         window.HexAPI.on('tree:changed', function () {
             if (activeWorkspace) loadTree();
         });
 
-        // Drive Sync Updates (hot-reload open doc or show non-destructive banner; close if deleted)
+        // A refresh pulled teammates' published pages. The payload is
+        // {updatedIds, deletedIds, detachedIds} (older builds sent a bare
+        // array of updated IDs). Deletions are reported to the user by
+        // sync:docs-removed, which the backend emits alongside this event, so
+        // they are only used here to close a page that no longer exists.
+        // The open page is reloaded only when it has no local edits: a draft
+        // is never overwritten (the backend does not touch drafts either).
         window.HexAPI.on('sync:docs-updated', async function (payload) {
-            var updatedIds = [];
-            var deletedIds = [];
-            if (Array.isArray(payload)) {
-                updatedIds = payload;
-            } else if (payload && typeof payload === 'object') {
-                updatedIds = Array.isArray(payload.updatedIds) ? payload.updatedIds : [];
-                deletedIds = Array.isArray(payload.deletedIds) ? payload.deletedIds : [];
-            }
-
+            var ids = Array.isArray(payload) ? payload : ((payload && payload.updatedIds) || []);
+            var deleted = (!Array.isArray(payload) && payload && payload.deletedIds) || [];
             updateRemoteUpdatesBadge(0, []);
-            await loadTree();
+            if (currentDocId && deleted.indexOf(currentDocId) >= 0) closeCurrentEditor();
 
-            if (!currentDocId) return;
-
-            if (deletedIds.indexOf(currentDocId) !== -1) {
-                closeCurrentEditor();
-                showToast('This page was deleted on Google Drive', 'warning', 5000);
+            var openChanged = currentDocId && ids.indexOf(currentDocId) >= 0;
+            if (openChanged && !isOpenPageClean() && window.__hexnoteHasUnsaved) {
+                // A teammate's version arrived under unsaved typing. Keep the
+                // typing, and remember which version it was based on so
+                // Publish asks before replacing theirs.
+                var id = currentDocId;
+                var base = currentDocMeta && currentDocMeta.driveModifiedAt;
+                // While the AI/external update banner is up, the stored page
+                // is that edit (a draft); the user's choice on the banner
+                // decides what is saved, so do not save the typing here.
+                if (!pendingExternalUpdate) await saveNow();
+                if (base) {
+                    try { await window.HexAPI.call('KeepEditBase', id, base); } catch (e) { console.error('KeepEditBase:', errorMessage(e)); }
+                }
+                showToast('A teammate published a newer version of this page while you were typing. Your text is kept; Publish will let you choose which version to keep.', 'warning', 9000,
+                    { label: 'Load theirs', run: function () { discardAndLoadTheirs(id, 'A teammate'); } });
+                await loadTree();
                 return;
             }
+            await loadTree();
+            if (openChanged && isOpenPageClean()) {
+                // A refresh started here already reports "N pages updated";
+                // one started by another window (e.g. the Unreal pane) does not.
+                var ownRefresh = !!refreshInFlight;
+                await reloadCurrentDoc();
+                if (!ownRefresh) showToast('Reloaded latest changes from Drive', 'info', 2500);
+            }
+        });
 
-            if (updatedIds.indexOf(currentDocId) !== -1) {
-                try {
-                    var fresh = await window.HexAPI.call('GetDocument', currentDocId);
-                    if (!fresh) return;
-                    if (!window.__hexnoteHasUnsaved) {
-                        applyDocumentToEditorAtomically(fresh);
-                        showToast('Reloaded latest changes from Drive', 'info', 2500);
-                    } else {
-                        showDocUpdateBanner('Updated on Drive while you have unsaved edits.', 'Reload', {
-                            source: 'drive',
-                            doc: fresh,
-                        });
-                    }
-                } catch (e) {
-                    console.error('sync:docs-updated reload error:', e);
-                }
+        // A teammate deleted pages on Drive: they are gone here too, except
+        // pages with unpublished local edits, which were kept as drafts.
+        window.HexAPI.on('sync:docs-removed', async function (data) {
+            var removed = (data && data.removed) || [];
+            var detached = (data && data.detached) || [];
+            if (currentDocId && removed.indexOf(currentDocId) >= 0) closeCurrentEditor();
+            await loadTree();
+            updateEmptyState();
+            if (removed.length) {
+                showToast(removed.length === 1 ? 'A page was deleted by a teammate.' : removed.length + ' pages were deleted by a teammate.', 'info');
+            }
+            if (detached.length) {
+                showToast((detached.length === 1 ? 'A page you edited was' : detached.length + ' pages you edited were') + ' deleted on Drive. Your edits are kept here as drafts.', 'warning', 8000);
             }
         });
 
@@ -525,23 +869,24 @@
 
             var source = data.source || 'external';
             var isAI = source === 'ai';
-            var docPayload = {
-                id: data.docId,
-                title: data.title,
-                content: data.content,
-                status: 'draft',
-                driveFileId: null,
-            };
-
-            // Preserve driveFileId metadata from tree if available
-            var node = findTreeNode(tree, data.docId);
-            if (node && node.document) {
-                docPayload.driveFileId = node.document.driveFileId || '';
-                if (docPayload.title === undefined) docPayload.title = node.document.title;
+            // Prefer the stored page so the status line gets status and
+            // driveModifiedAt; fall back to the event payload.
+            var docPayload = null;
+            try { docPayload = await window.HexAPI.call('GetDocument', data.docId); } catch (e) { docPayload = null; }
+            if (!docPayload) {
+                var known = findDoc(data.docId);
+                docPayload = {
+                    id: data.docId,
+                    title: data.title !== undefined ? data.title : (known ? known.title : ''),
+                    content: data.content,
+                    status: 'draft',
+                    driveFileId: known ? (known.driveFileId || '') : '',
+                };
             }
+            if (data.docId !== currentDocId) return;
 
             if (!window.__hexnoteHasUnsaved) {
-                applyDocumentToEditorAtomically(docPayload);
+                applyDocToEditor(docPayload);
                 showToast(isAI ? 'Updated by AI' : 'Updated externally', 'info', 2500);
             } else {
                 var label = isAI ? 'AI updated this doc' : 'This doc was updated externally';
@@ -613,8 +958,13 @@
             var doc = pendingExternalUpdate.doc;
             var src = pendingExternalUpdate.source;
             hideDocUpdateBanner();
-            applyDocumentToEditorAtomically(doc);
+            applyDocToEditor(doc);
             showToast(src === 'drive' ? 'Reloaded Drive version' : 'Applied external update', 'success', 2500);
+            // applyDocToEditor marks the editor clean against the applied
+            // text. If an explicit save (Ctrl+S, page switch) stored the
+            // user's typing while the banner was up, the DB no longer holds
+            // the applied version: write it back so editor and DB agree.
+            persistAppliedDoc(doc);
         });
 
         document.getElementById('btn-banner-keep').addEventListener('click', function () {
@@ -624,40 +974,44 @@
         });
     }
 
-    // Atomically replaces editor content + title + baseline without letting auto-save clobber it.
-    function applyDocumentToEditorAtomically(doc) {
+    async function persistAppliedDoc(doc) {
+        if (!doc || !doc.id) return;
+        try {
+            var stored = await window.HexAPI.call('GetDocument', doc.id);
+            if (stored && stored.content === doc.content && stored.title === doc.title) return;
+            var saved = await window.HexAPI.call('UpdateDocument', doc.id, doc.title || 'Untitled', doc.content || '');
+            if (saved && doc.id === currentDocId) setDocMeta(saved);
+            await loadTree();
+        } catch (e) {
+            console.error('persist applied update:', errorMessage(e));
+        }
+    }
+
+    // applyDocToEditor shows a stored page in the open editor: title, body
+    // (with a fresh undo history), clean baseline and status line. It is the
+    // one way content is swapped in, for page switches, reloads after a
+    // refresh, AI/MCP edits and conflict resolutions. isApplyingExternalUpdate
+    // keeps the swap itself from scheduling an auto-save.
+    function applyDocToEditor(doc) {
         if (!doc || !editor) return;
         clearTimeout(saveTimeout);
         isApplyingExternalUpdate = true;
         try {
-            lastKnownTitle = doc.title || '';
-            document.getElementById('doc-title').value = lastKnownTitle;
-            editor.commands.setContent(doc.content || '', false);
-            // Capture TipTap's normalized Markdown output as the baseline so minor syntax
-            // differences (e.g. `*` vs `-` lists) never falsely dirty read-only docs on switch.
-            lastKnownContent = (editor.storage && editor.storage.markdown)
-                ? editor.storage.markdown.getMarkdown()
-                : (doc.content || '');
-            window.__hexnoteHasUnsaved = false;
-            setSaveStatus('Saved');
-            updatePublishButtonForDoc(doc);
+            document.getElementById('doc-title').value = doc.title || '';
+            loadEditorContent(doc.content);
+            // Compare future edits against the serializer's own output, not the
+            // raw file: TipTap's markdown round-trip is not byte-identical
+            // (blank lines after lists/tables, escaping), so comparing against
+            // doc.content would mark untouched pages as modified.
+            markClean(doc.title || '');
+            saveState = 'saved';
+            setDocMeta(doc);
         } finally {
             isApplyingExternalUpdate = false;
         }
         hideDocUpdateBanner();
         if (window.HexUELinks) {
             window.HexUELinks.validateDocumentLinks();
-        }
-    }
-
-    function updatePublishButtonForDoc(doc) {
-        var publishBtn = document.getElementById('btn-publish');
-        if (!publishBtn) return;
-        if (doc && doc.status === 'draft') {
-            publishBtn.style.display = '';
-            publishBtn.textContent = doc.driveFileId ? 'Publish Changes' : 'Publish';
-        } else {
-            publishBtn.style.display = 'none';
         }
     }
 
@@ -679,13 +1033,13 @@
             badge.textContent = count > 9 ? '9+' : String(count);
             badge.classList.remove('hidden');
             var summary = (titles && titles.length)
-                ? 'Remote updates available (' + count + '): ' + titles.slice(0, 5).join(', ')
-                : count + ' remote update' + (count === 1 ? '' : 's') + ' available — click to sync';
+                ? 'Refresh from Drive: ' + count + ' update' + (count === 1 ? '' : 's') + ' available (' + titles.slice(0, 5).join(', ') + ')'
+                : 'Refresh from Drive: ' + count + ' update' + (count === 1 ? '' : 's') + ' available';
             btn.title = summary;
         } else {
             badge.classList.add('hidden');
             badge.textContent = '';
-            btn.title = 'Sync with Drive';
+            btn.title = 'Refresh from Drive: get pages your teammates published';
         }
     }
 
@@ -717,17 +1071,39 @@
         }
 
         noWs.classList.add('hidden');
+        knownWorkspaces = workspaces;
         grid.innerHTML = workspaces.map(function (ws) {
-            var synced = ws.lastSyncedAt ? 'Last synced: ' + new Date(ws.lastSyncedAt).toLocaleString() : 'Never synced';
-            return '<div class="workspace-card" data-id="' + escapeHtml(ws.id) + '" data-name="' + escapeHtml(ws.name) + '">' +
+            var synced = ws.lastSyncedAt ? 'Refreshed from Drive ' + new Date(ws.lastSyncedAt).toLocaleString() : 'Not refreshed yet';
+            var tag = '';
+            if (ws.access === 'owner') tag = '<span class="ws-tag ws-tag-owner" title="You own this Google Drive folder">Owner</span>';
+            else if (ws.access === 'writer') tag = '<span class="ws-tag" title="Shared with you; you can edit">Shared \u00b7 Editor</span>';
+            else if (ws.access === 'reader' || ws.access === 'commenter') tag = '<span class="ws-tag" title="Shared with you; you can view">Shared \u00b7 Viewer</span>';
+            return '<div class="workspace-card" tabindex="0" role="button" data-id="' + escapeHtml(ws.id) + '" data-name="' + escapeHtml(ws.name) + '" aria-label="Open workspace ' + escapeHtml(ws.name) + '">' +
                 '<div class="workspace-card-body">' +
                 '<h3>' + escapeHtml(ws.name) + '</h3>' +
                 '<p class="workspace-meta">' + escapeHtml(synced) + '</p>' +
                 '</div>' +
-                '<button class="ws-menu-btn" data-id="' + escapeHtml(ws.id) + '" data-name="' + escapeHtml(ws.name) + '" title="Options">\u22EE</button>' +
+                '<div class="workspace-card-footer">' + tag +
+                (ws.driveFolderUrl ? '<button class="ws-drive-link btn-link" data-url="' + escapeHtml(ws.driveFolderUrl) + '">Open in Drive</button>' : '') +
+                '</div>' +
+                '<button class="ws-menu-btn" data-id="' + escapeHtml(ws.id) + '" data-name="' + escapeHtml(ws.name) + '" title="Options" aria-label="Options for ' + escapeHtml(ws.name) + '">\u22EE</button>' +
                 '</div>';
         }).join('');
 
+        grid.querySelectorAll('.ws-drive-link').forEach(function (btn) {
+            btn.addEventListener('click', function (e) {
+                e.stopPropagation();
+                window.HexAPI.openExternalURL(btn.dataset.url);
+            });
+        });
+        grid.querySelectorAll('.workspace-card').forEach(function (card) {
+            card.addEventListener('keydown', function (e) {
+                if (e.target !== card) return;
+                if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openWorkspace(card.dataset.id); }
+            });
+        });
+
+        // Click card body → open workspace
         grid.querySelectorAll('.workspace-card').forEach(function (card) {
             card.addEventListener('click', function (e) {
                 if (e.target.closest('.ws-menu-btn')) return;
@@ -757,6 +1133,43 @@
         };
     }
 
+    // startWorkspaceRename edits a workspace card's name in place.
+    function startWorkspaceRename(wsId) {
+        var card = document.querySelector('.workspace-card[data-id="' + cssEscape(wsId) + '"]');
+        if (!card) return;
+        var h3 = card.querySelector('h3');
+        var oldName = card.dataset.name;
+        var input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'input-text ws-rename-input';
+        input.value = oldName;
+        input.setAttribute('aria-label', 'Workspace name');
+        h3.replaceWith(input);
+        input.focus();
+        input.select();
+
+        var done = false;
+        async function finish(commit) {
+            if (done) return;
+            done = true;
+            var name = input.value.trim();
+            if (commit && name && name !== oldName) {
+                try { await window.HexAPI.call('RenameWorkspace', wsId, name); } catch (e) { showError('rename the workspace', e); }
+            }
+            try {
+                showWorkspacesView(await window.HexAPI.call('GetWorkspaces'));
+            } catch (e) { showError('load your workspaces', e); }
+        }
+        input.addEventListener('keydown', function (e) {
+            e.stopPropagation();
+            if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+            else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+        });
+        input.addEventListener('blur', function () { finish(true); });
+        input.addEventListener('click', function (e) { e.stopPropagation(); });
+    }
+
+    var knownWorkspaces = [];
     var wsContextTargetId = null;
     var wsContextTargetName = null;
 
@@ -764,51 +1177,65 @@
         wsContextTargetId = wsId;
         wsContextTargetName = wsName;
         var menu = document.getElementById('ws-context-menu');
+        // A keyboard "click" on the ⋮ button has no pointer position.
+        var fromKeyboard = e.detail === 0 && e.currentTarget && e.currentTarget.getBoundingClientRect;
+        if (fromKeyboard) e = anchorEvent(e.currentTarget);
+        menuReturnFocus = fromKeyboard ? document.activeElement : null;
         menu.style.top = e.clientY + 'px';
         menu.style.left = e.clientX + 'px';
         menu.classList.remove('hidden');
 
         var isCard = !!wsId;
         menu.querySelector('[data-action="ws-open"]').style.display = isCard ? '' : 'none';
+        menu.querySelector('[data-action="ws-drive"]').style.display = isCard ? '' : 'none';
         menu.querySelector('[data-action="ws-rename"]').style.display = isCard ? '' : 'none';
         menu.querySelector('[data-action="ws-permissions"]').style.display = isCard ? '' : 'none';
         menu.querySelector('[data-action="ws-delete"]').style.display = isCard ? '' : 'none';
         menu.querySelector('[data-action="ws-new"]').style.display = isCard ? 'none' : '';
         var sep = menu.querySelector('hr');
         if (sep) sep.style.display = isCard ? '' : 'none';
+        keepMenuOnScreen(menu);
+        if (fromKeyboard) focusMenu(menu);
+    }
+
+    // keepMenuOnScreen nudges a menu that would overflow the window.
+    function keepMenuOnScreen(menu) {
+        var r = menu.getBoundingClientRect();
+        if (r.right > window.innerWidth - 8) menu.style.left = Math.max(8, window.innerWidth - r.width - 8) + 'px';
+        if (r.bottom > window.innerHeight - 8) menu.style.top = Math.max(8, window.innerHeight - r.height - 8) + 'px';
     }
 
     async function onWsContextAction(e) {
-        var action = e.target.dataset.action;
+        var action = e.target.closest('button').dataset.action;
         document.getElementById('ws-context-menu').classList.add('hidden');
         var targetId = wsContextTargetId;
         var targetName = wsContextTargetName;
         wsContextTargetId = null;
         wsContextTargetName = null;
+        restoreMenuFocus();
 
         switch (action) {
             case 'ws-open':
                 if (targetId) openWorkspace(targetId);
                 break;
+            case 'ws-drive':
+                var target = knownWorkspaces.filter(function (w) { return w.id === targetId; })[0];
+                if (target && target.driveFolderUrl) window.HexAPI.openExternalURL(target.driveFolderUrl);
+                break;
             case 'ws-rename':
                 if (!targetId) break;
-                var newName = await showInputModal('Rename Workspace', targetName, 'Workspace name');
-                if (newName && newName.trim()) {
-                    await window.HexAPI.call('RenameWorkspace', targetId, newName.trim());
-                    var ws = await window.HexAPI.call('GetWorkspaces');
-                    showWorkspacesView(ws);
-                }
+                startWorkspaceRename(targetId);
                 break;
             case 'ws-delete':
                 if (!targetId) break;
-                var okDel = await showConfirmModal(
-                    'Delete Workspace',
-                    'Delete workspace "' + targetName + '"? Local data will be removed. Google Drive folder is not affected.',
-                    'Delete',
-                    true
-                );
-                if (okDel) {
-                    await window.HexAPI.call('DeleteWorkspace', targetId);
+                var ok = await askConfirm(
+                    'Remove "' + targetName + '" from this PC?',
+                    'The Google Drive folder and its published pages stay on Drive, and you can add the workspace again later. Drafts that were never published are deleted.',
+                    'Remove from this PC', true);
+                if (ok) {
+                    try {
+                        await window.HexAPI.call('DeleteWorkspace', targetId);
+                    } catch (e) { showError('remove the workspace', e); break; }
                     var ws2 = await window.HexAPI.call('GetWorkspaces');
                     showWorkspacesView(ws2);
                 }
@@ -826,8 +1253,9 @@
     }
 
     async function doSignOut() {
+        await leaveEditor();
         await window.HexAPI.call('SignOut');
-        showView('view-signin');
+        showSigninView('');
     }
 
     function bindWorkspacesEvents() {
@@ -859,10 +1287,13 @@
             updateRemoteUpdatesBadge(0, []);
             await loadTree();
             startRemoteUpdatePolling();
-            triggerSync();
+            // Pull published pages from Drive
+            triggerSync({ quiet: true });
+            // Refresh the member cache quietly so workspace cards can show
+            // whether this folder is yours or shared with you.
+            window.HexAPI.call('GetWorkspaceMembers', activeWorkspace.id).catch(function () { /* optional */ });
         } catch (e) {
-            console.error('Open workspace error:', e);
-            showToast('Failed to open workspace', 'error');
+            showError('open the workspace', e);
         }
     }
 
@@ -874,7 +1305,7 @@
             loadFolders('root');
         });
 
-        document.getElementById('btn-path-join').addEventListener('click', function () {
+        document.getElementById('btn-path-join').addEventListener('click', async function () {
             showView('view-join');
             loadSharedFolders('');
         });
@@ -894,7 +1325,7 @@
                 loadFolders(parentId);
                 showToast('Folder created', 'success');
             } catch (e) {
-                showToast('Error creating folder: ' + (e.message || e), 'error');
+                showError('create the folder', e);
             }
         });
 
@@ -908,7 +1339,7 @@
                 showToast('Workspace created!', 'success');
                 showWorkspacesView(workspaces);
             } catch (e) {
-                showToast('Error creating workspace: ' + (e.message || e), 'error');
+                showError('create the workspace', e);
             }
         });
 
@@ -948,7 +1379,9 @@
                 document.getElementById('btn-join-select').disabled = false;
                 document.querySelectorAll('#shared-folder-list .folder-item').forEach(function (b) { b.classList.remove('selected'); });
             } catch (e) {
-                resultEl.textContent = 'Error: ' + (e.message || e);
+                resultEl.textContent = errorCode(e) === 'ERR_NOTFOUND'
+                    ? 'No folder found at that link, or it isn\u2019t shared with ' + ((authStatus && authStatus.userEmail) || 'you') + '.'
+                    : describeError(e).text;
                 resultEl.className = 'status-text error-text';
                 selectedSharedFolder = null;
                 document.getElementById('btn-join-select').disabled = true;
@@ -968,7 +1401,7 @@
                 showToast('Workspace joined!', 'success');
                 showWorkspacesView(workspaces);
             } catch (e) {
-                showToast('Error joining workspace: ' + (e.message || e), 'error');
+                showError('join the workspace', e);
             }
         });
 
@@ -1015,7 +1448,8 @@
             });
         } catch (e) {
             loadingEl.classList.add('hidden');
-            listEl.innerHTML = '<div class="folder-empty">Error loading shared folders: ' + escapeHtml(e.message || String(e)) + '</div>';
+            console.error('SearchSharedFolders:', errorMessage(e));
+            listEl.innerHTML = '<div class="folder-empty">' + escapeHtml(describeError(e, 'load shared folders').text) + '</div>';
         }
     }
 
@@ -1050,7 +1484,8 @@
             });
         } catch (e) {
             loadingEl.classList.add('hidden');
-            listEl.innerHTML = '<div class="folder-empty">Error loading folders: ' + escapeHtml(e.message || String(e)) + '</div>';
+            console.error('ListDriveFolders:', errorMessage(e));
+            listEl.innerHTML = '<div class="folder-empty">' + escapeHtml(describeError(e, 'load your Drive folders').text) + '</div>';
         }
     }
 
@@ -1077,28 +1512,19 @@
 
         editor = new TipTap.Editor({
             element: document.getElementById('editor'),
-            extensions: [
-                TipTap.StarterKit,
-                TipTap.Image.configure({ inline: false, allowBase64: false, HTMLAttributes: { draggable: 'true' } }),
-                TipTap.Placeholder.configure({ placeholder: 'Start writing... (Type [[ or @ue: to link Unreal assets)' }),
-                TipTap.Table.configure({ resizable: true }),
-                TipTap.TableRow,
-                TipTap.TableCell,
-                TipTap.TableHeader,
-                TipTap.TaskList,
-                TipTap.TaskItem.configure({ nested: true }),
-                TipTap.Link.configure({ openOnClick: false, protocols: ['ue', 'hexnote'] }),
-                TipTap.Markdown,
-            ],
+            extensions: editorExtensions(true),
             onUpdate: function () { onEditorChange(); },
             editorProps: {
                 handleDrop: function (view, event, slice, moved) {
                     if (moved) return false;
+                    // Handle image files dropped from OS
                     var files = imageFilesOf(event.dataTransfer && event.dataTransfer.files);
                     if (!files.length) return false;
                     event.preventDefault();
+                    // Insert where the files were dropped, not wherever the cursor was.
+                    // Dropped onto a gallery, the images join that carousel instead.
                     var hit = view.posAtCoords({ left: event.clientX, top: event.clientY });
-                    handleImageFiles(files, hit ? hit.pos : null);
+                    handleImageFiles(files, hit ? hit.pos : null, HexGallery.targetOf(event.target));
                     return true;
                 },
                 handlePaste: function (view, event) {
@@ -1112,7 +1538,8 @@
                     }
                     if (!files.length) return false;
                     event.preventDefault();
-                    handleImageFiles(files, null);
+                    // Pasted while editing a gallery's image list, the images join that gallery.
+                    handleImageFiles(files, null, HexGallery.selectionTarget(editor));
                     return true;
                 },
             },
@@ -1120,6 +1547,9 @@
 
         // Render ```mermaid code blocks as diagrams
         HexMermaid.attach(editor);
+        // Render ```gallery code blocks as image carousels (see gallery-block.js).
+        // After HexMermaid: the gallery view wraps the codeBlock view registered there.
+        HexGallery.attach(editor);
 
         // Attach Unreal smart links, hover popover, paste converter, [[ / @ue: picker & drop receiver
         if (window.HexUELinks) {
@@ -1131,6 +1561,93 @@
         }
 
         buildEditorToolbar();
+        // Link clicks are handled by ue-links.js (handleClick): ue:// and
+        // hexnote:// chips navigate on a plain click, web links open in the
+        // browser with Ctrl+click (plain clicks edit text; inside the Unreal
+        // pane a plain click opens them too). The WebView must
+        // never follow a link itself (TipTap renders target="_blank"), so the
+        // default action of every link click in the editor is cancelled.
+        document.getElementById('editor').addEventListener('click', function (e) {
+            if (e.target.closest && e.target.closest('a[href]')) e.preventDefault();
+        });
+    }
+
+    // normalizeUrl accepts web and mail links only; a bare domain gets https://.
+    function normalizeUrl(raw) {
+        var url = (raw || '').trim();
+        if (!url) return '';
+        if (/^mailto:/i.test(url)) return url;
+        if (!/^[a-z][a-z0-9+.-]*:/i.test(url)) url = 'https://' + url.replace(/^\/+/, '');
+        return /^https?:\/\/[^\s]+$/i.test(url) ? url : '';
+    }
+
+    // editLink adds, changes or removes the link on the selection.
+    async function editLink() {
+        if (!editor) return;
+        var prev = editor.getAttributes('link').href || '';
+        var choices = [];
+        if (prev) choices.push({ id: 'link-remove', label: 'Remove link', value: 'remove', kind: 'secondary' });
+        choices.push({ id: 'link-ok', label: prev ? 'Update link' : 'Add link', value: 'ok', kind: 'primary' });
+        var res = await askText({
+            title: prev ? 'Edit link' : 'Add link',
+            body: '',
+            label: 'Web address',
+            value: prev,
+            placeholder: 'https://example.com',
+            choices: choices,
+        });
+        if (!res) return;
+        var chain = editor.chain().focus().extendMarkRange('link');
+        if (res.choice === 'remove') { chain.unsetLink().run(); return; }
+        var url = normalizeUrl(res.text);
+        if (!url) { showToast('Enter a web address such as https://example.com', 'warning'); return; }
+        if (editor.state.selection.empty && !prev) {
+            editor.chain().focus().insertContent({ type: 'text', text: url, marks: [{ type: 'link', attrs: { href: url } }] }).run();
+        } else {
+            chain.setLink({ href: url }).run();
+        }
+    }
+
+    // editorExtensions builds the extension list shared by the main editor
+    // and the read-only version preview.
+    function editorExtensions(editable) {
+        return [
+            // TipTap 3's StarterKit bundles its own Link (openOnClick: true, which
+            // makes the WebView open links itself). Turn it off so the Link
+            // configured below is the only one.
+            TipTap.StarterKit.configure({ link: false }),
+            TipTap.Image.configure({ inline: false, allowBase64: false, HTMLAttributes: { draggable: editable ? 'true' : 'false' } }),
+            TipTap.Placeholder.configure({ placeholder: editable ? 'Start writing... (Type [[ or @ue: to link Unreal assets)' : '' }),
+            TipTap.Table.configure({ resizable: editable }),
+            TipTap.TableRow,
+            TipTap.TableCell,
+            TipTap.TableHeader,
+            TipTap.TaskList,
+            TipTap.TaskItem.configure({ nested: true }),
+            // ue:// and hexnote:// are HexNote's smart-link schemes (see ue-links.js);
+            // allowing them in the preview too keeps chips in version previews.
+            TipTap.Link.configure({ openOnClick: false, protocols: ['ue', 'hexnote'] }),
+            TipTap.Markdown,
+        ];
+    }
+
+    // The version preview is a read-only editor, so it looks like the page.
+    var previewEditor = null;
+
+    function showPreviewMarkdown(markdown) {
+        var el = document.getElementById('history-preview-content');
+        if (!previewEditor) {
+            previewEditor = new TipTap.Editor({ element: el, editable: false, extensions: editorExtensions(false) });
+        }
+        previewEditor.commands.setContent(markdown || '', { emitUpdate: false });
+        el.scrollTop = 0;
+    }
+
+    function setPreviewStatus(text) {
+        var st = document.getElementById('history-preview-status');
+        st.textContent = text || '';
+        st.classList.toggle('hidden', !text);
+        document.getElementById('history-preview-content').classList.toggle('hidden', !!text);
     }
 
     function imageFilesOf(fileList) {
@@ -1139,19 +1656,49 @@
         });
     }
 
-    async function handleImageFiles(files, pos) {
+    // Upload every image, then insert them all in ONE transaction.
+    //
+    // Why not setImage() per file: TipTap places the selection after an
+    // inserted block with Selection.near(end, -1), which for an image resolves
+    // to a NodeSelection on the image just inserted — so the next setImage()
+    // replaced it, and a multi-file drop ended up showing only the last image.
+    //
+    // pos: document position to insert at (drop point), or null for the cursor.
+    // A NodeSelection (e.g. a selected image) is inserted after, not replaced.
+    // Uploads image files and returns [{src, alt}] for the ones that succeeded.
+    async function uploadImages(files) {
         files = imageFilesOf(files);
-        var nodes = [];
+        var images = [];
+        // Sequential on purpose: identical files map to the same asset id on the
+        // backend, and parallel UploadImage calls could race on creating it.
         for (var i = 0; i < files.length; i++) {
             var url = await uploadImageBlob(files[i]);
-            if (url) nodes.push({ type: 'image', attrs: { src: url, alt: files[i].name || 'image' } });
+            if (url) images.push({ src: url, alt: files[i].name || 'image' });
         }
-        if (!nodes.length || !editor) return;
+        return images;
+    }
 
+    // pos: document position to insert at (drop point), or null for the cursor.
+    // intoGallery: a HexGallery target (from targetOf/selectionTarget) to append to instead.
+    async function handleImageFiles(files, pos, intoGallery) {
+        var images = await uploadImages(files);
+        if (!images.length || !editor) return;
+        if (intoGallery && HexGallery.append(editor, intoGallery, images)) return;
+
+        var nodes = images.map(function (img) { return { type: 'image', attrs: img }; });
         var docSize = editor.state.doc.content.size;
         var at = (typeof pos === 'number') ? pos : editor.state.selection.to;
         at = Math.max(0, Math.min(at, docSize));
         editor.chain().focus().insertContentAt(at, nodes).run();
+    }
+
+    function pickImageFiles(onPicked) {
+        var input = document.createElement('input');
+        input.type = 'file';
+        input.accept = 'image/*';
+        input.multiple = true;
+        input.onchange = function () { if (input.files.length) onPicked(input.files); };
+        input.click();
     }
 
     async function uploadImageBlob(blob) {
@@ -1164,7 +1711,7 @@
                     url = url.replace(/^\/+/, '/');
                     resolve(url);
                 } catch (e) {
-                    showToast('Image upload failed: ' + (e.message || e), 'error');
+                    showError('add the image', e);
                     resolve(null);
                 }
             };
@@ -1176,80 +1723,99 @@
         var toolbar = document.createElement('div');
         toolbar.className = 'editor-toolbar';
 
-        var linkSvg = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M6.5 9.5l3-3M5 7.5L3.75 8.75a2.5 2.5 0 003.5 3.5L8.5 11M11 8.5l1.25-1.25a2.5 2.5 0 00-3.5-3.5L7.5 5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
-        var camSvg = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M2 5.5A1.5 1.5 0 013.5 4h1.3l.9-1.5h4.6l.9 1.5h1.3A1.5 1.5 0 0114 5.5v6.5a1.5 1.5 0 01-1.5 1.5h-9A1.5 1.5 0 012 12V5.5z" stroke="currentColor" stroke-width="1.4"/><circle cx="8" cy="8.7" r="2.2" stroke="currentColor" stroke-width="1.4"/></svg>';
+        var ICON_LINK = '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M6.5 9.5l3-3M7 4.5l1-1a2.8 2.8 0 014 4l-1 1M9 11.5l-1 1a2.8 2.8 0 01-4-4l1-1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
+        var ICON_UNDO = '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M5 3L2 6l3 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.5 6H10a4 4 0 010 8H7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
+        var ICON_REDO = '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M11 3l3 3-3 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M13.5 6H6a4 4 0 000 8h3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
+        var ICON_CAMERA = '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2 5.5A1.5 1.5 0 013.5 4h1.3l.9-1.5h4.6l.9 1.5h1.3A1.5 1.5 0 0114 5.5v6.5a1.5 1.5 0 01-1.5 1.5h-9A1.5 1.5 0 012 12V5.5z" stroke="currentColor" stroke-width="1.4"/><circle cx="8" cy="8.7" r="2.2" stroke="currentColor" stroke-width="1.4"/></svg>';
 
+        // name: accessible name and tooltip; keys: TipTap's built-in shortcut
+        // (see the extensions' addKeyboardShortcuts), shown in the tooltip.
         var groups = [
             [
-                { label: 'H1', cmd: function () { editor.chain().focus().toggleHeading({ level: 1 }).run(); }, active: function () { return editor.isActive('heading', { level: 1 }); } },
-                { label: 'H2', cmd: function () { editor.chain().focus().toggleHeading({ level: 2 }).run(); }, active: function () { return editor.isActive('heading', { level: 2 }); } },
-                { label: 'H3', cmd: function () { editor.chain().focus().toggleHeading({ level: 3 }).run(); }, active: function () { return editor.isActive('heading', { level: 3 }); } },
+                { icon: ICON_UNDO, name: 'Undo', keys: 'Mod+Z', cmd: function () { editor.chain().focus().undo().run(); }, enabled: function () { return editor.can().undo(); } },
+                { icon: ICON_REDO, name: 'Redo', keys: 'Mod+Y', cmd: function () { editor.chain().focus().redo().run(); }, enabled: function () { return editor.can().redo(); } },
             ],
             [
-                { label: 'B', cmd: function () { editor.chain().focus().toggleBold().run(); }, active: function () { return editor.isActive('bold'); }, style: 'font-weight:bold' },
-                { label: 'I', cmd: function () { editor.chain().focus().toggleItalic().run(); }, active: function () { return editor.isActive('italic'); }, style: 'font-style:italic' },
-                { label: 'S', cmd: function () { editor.chain().focus().toggleStrike().run(); }, active: function () { return editor.isActive('strike'); }, style: 'text-decoration:line-through' },
-                { label: '<>', cmd: function () { editor.chain().focus().toggleCode().run(); }, active: function () { return editor.isActive('code'); } },
+                { label: 'H1', name: 'Heading 1', keys: 'Mod+Alt+1', cmd: function () { editor.chain().focus().toggleHeading({ level: 1 }).run(); }, active: function () { return editor.isActive('heading', { level: 1 }); } },
+                { label: 'H2', name: 'Heading 2', keys: 'Mod+Alt+2', cmd: function () { editor.chain().focus().toggleHeading({ level: 2 }).run(); }, active: function () { return editor.isActive('heading', { level: 2 }); } },
+                { label: 'H3', name: 'Heading 3', keys: 'Mod+Alt+3', cmd: function () { editor.chain().focus().toggleHeading({ level: 3 }).run(); }, active: function () { return editor.isActive('heading', { level: 3 }); } },
             ],
             [
-                { label: '\u2014', title: 'Horizontal Rule', cmd: function () { editor.chain().focus().setHorizontalRule().run(); } },
-                { label: '\u201C', title: 'Blockquote', cmd: function () { editor.chain().focus().toggleBlockquote().run(); }, active: function () { return editor.isActive('blockquote'); } },
+                { label: 'B', name: 'Bold', keys: 'Mod+B', cmd: function () { editor.chain().focus().toggleBold().run(); }, active: function () { return editor.isActive('bold'); }, style: 'font-weight:bold' },
+                { label: 'I', name: 'Italic', keys: 'Mod+I', cmd: function () { editor.chain().focus().toggleItalic().run(); }, active: function () { return editor.isActive('italic'); }, style: 'font-style:italic' },
+                { label: 'S', name: 'Strikethrough', keys: 'Mod+Shift+S', cmd: function () { editor.chain().focus().toggleStrike().run(); }, active: function () { return editor.isActive('strike'); }, style: 'text-decoration:line-through' },
+                { label: '<>', name: 'Inline code', keys: 'Mod+E', cmd: function () { editor.chain().focus().toggleCode().run(); }, active: function () { return editor.isActive('code'); } },
+                { icon: ICON_LINK, name: 'Link', keys: '', hint: 'web, ue:// or hexnote:// address', cmd: function () { if (window.HexUELinks) window.HexUELinks.openInsertLinkDialog(); else editLink(); }, active: function () { return editor.isActive('link'); } },
             ],
             [
-                { label: '\u2022', title: 'Bullet List', cmd: function () { editor.chain().focus().toggleBulletList().run(); }, active: function () { return editor.isActive('bulletList'); } },
-                { label: '1.', title: 'Ordered List', cmd: function () { editor.chain().focus().toggleOrderedList().run(); }, active: function () { return editor.isActive('orderedList'); } },
-                { label: '\u2611', title: 'Task List', cmd: function () { editor.chain().focus().toggleTaskList().run(); }, active: function () { return editor.isActive('taskList'); } },
+                { label: '—', name: 'Horizontal rule', keys: '', hint: 'or type --- on an empty line', cmd: function () { editor.chain().focus().setHorizontalRule().run(); } },
+                { label: '“', name: 'Quote', keys: 'Mod+Shift+B', cmd: function () { editor.chain().focus().toggleBlockquote().run(); }, active: function () { return editor.isActive('blockquote'); } },
             ],
             [
-                { label: '\u229E', title: 'Table', cmd: function () { editor.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run(); } },
+                { label: '•', name: 'Bullet list', keys: 'Mod+Shift+8', cmd: function () { editor.chain().focus().toggleBulletList().run(); }, active: function () { return editor.isActive('bulletList'); } },
+                { label: '1.', name: 'Numbered list', keys: 'Mod+Shift+7', cmd: function () { editor.chain().focus().toggleOrderedList().run(); }, active: function () { return editor.isActive('orderedList'); } },
+                { label: '☑', name: 'Task list', keys: 'Mod+Shift+9', cmd: function () { editor.chain().focus().toggleTaskList().run(); }, active: function () { return editor.isActive('taskList'); } },
+            ],
+            [
+                { label: '⊞', name: 'Table', keys: '', cmd: function () { editor.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run(); } },
                 {
-                    label: '\uD83D\uDDBC', title: 'Image', cmd: function () {
-                        var input = document.createElement('input');
-                        input.type = 'file';
-                        input.accept = 'image/*';
-                        input.multiple = true;
-                        input.onchange = function () { handleImageFiles(input.files, null); };
-                        input.click();
+                    label: '🖼', name: 'Image', keys: '', hint: 'or paste / drop an image', cmd: function () {
+                        var target = HexGallery.selectionTarget(editor);
+                        pickImageFiles(function (files) { handleImageFiles(files, null, target); });
                     }
                 },
                 {
-                    html: linkSvg, title: 'Insert Link', cmd: function () {
-                        if (window.HexUELinks) window.HexUELinks.openInsertLinkDialog();
-                    }, active: function () { return editor.isActive('link'); }
+                    label: '🎞', name: 'Image gallery', keys: '', hint: 'a swipeable carousel; drop more images onto it', cmd: function () {
+                        var at = editor.state.selection.to;
+                        pickImageFiles(async function (files) {
+                            var images = await uploadImages(files);
+                            if (images.length) HexGallery.insert(editor, images, Math.min(at, editor.state.doc.content.size));
+                        });
+                    },
+                    active: function () { return HexGallery.isActive(editor); }
                 },
             ],
             [
-                { label: '{}', title: 'Code Block', cmd: function () { editor.chain().focus().toggleCodeBlock().run(); }, active: function () { return editor.isActive('codeBlock'); } },
-                { label: '\u2387', title: 'Mermaid Diagram', cmd: function () { HexMermaid.insert(editor); }, active: function () { return HexMermaid.isActive(editor); } },
+                { label: '{}', name: 'Code block', keys: 'Mod+Alt+C', cmd: function () { editor.chain().focus().toggleCodeBlock().run(); }, active: function () { return editor.isActive('codeBlock'); } },
+                { label: '⎇', name: 'Mermaid diagram', keys: '', cmd: function () { HexMermaid.insert(editor); }, active: function () { return HexMermaid.isActive(editor); } },
             ],
             [
+                // Unreal Engine tools (see ue-links.js).
                 {
-                    label: 'UE Ref', title: 'Insert Unreal Reference ([[ or @ue:)', className: 'toolbar-btn-ue', cmd: function () {
+                    label: 'UE Ref', name: 'Unreal reference', keys: '', hint: 'or type [[ or @ue:', className: 'toolbar-btn-ue', cmd: function () {
                         if (window.HexUELinks) window.HexUELinks.openPicker();
                     }
                 },
                 {
-                    html: camSvg, title: 'Capture Unreal Viewport', className: 'toolbar-btn-ue', cmd: function () {
+                    icon: ICON_CAMERA, name: 'Capture Unreal viewport', keys: '', className: 'toolbar-btn-ue', cmd: function () {
                         if (window.HexUELinks) window.HexUELinks.captureAndInsertViewport();
                     }
                 },
             ],
         ];
 
+        toolbar.setAttribute('role', 'toolbar');
+        toolbar.setAttribute('aria-label', 'Formatting');
+
         groups.forEach(function (group, gi) {
             if (gi > 0) {
                 var sep = document.createElement('span');
                 sep.className = 'toolbar-sep';
+                sep.setAttribute('aria-hidden', 'true');
                 toolbar.appendChild(sep);
             }
             group.forEach(function (btn) {
                 var el = document.createElement('button');
                 el.type = 'button';
                 el.className = 'toolbar-btn' + (btn.className ? ' ' + btn.className : '');
-                if (btn.html) el.innerHTML = btn.html;
-                else el.textContent = btn.label;
-                el.title = btn.title || btn.label;
+                if (btn.icon) el.innerHTML = btn.icon; else el.textContent = btn.label;
+                el.setAttribute('aria-label', btn.name);
+                el.title = btn.name + (btn.keys ? ' (' + shortcutLabel(btn.keys) + ')' : '') + (btn.hint ? ' — ' + btn.hint : '');
+                if (btn.keys) el.setAttribute('aria-keyshortcuts', btn.keys.replace('Mod', isMac ? 'Meta' : 'Control'));
+                if (btn.active) el.setAttribute('aria-pressed', 'false');
                 if (btn.style) el.setAttribute('style', btn.style);
+                // Keep the editor's selection: act on mousedown's default being prevented.
+                el.addEventListener('mousedown', function (e) { e.preventDefault(); });
                 el.addEventListener('click', function (e) { e.preventDefault(); btn.cmd(); updateToolbarState(); });
                 toolbar.appendChild(el);
             });
@@ -1266,17 +1832,19 @@
             var idx = 0;
             groups.forEach(function (group) {
                 group.forEach(function (btn) {
-                    if (buttons[idx]) {
-                        if (btn.active && btn.active()) {
-                            buttons[idx].classList.add('active');
-                        } else {
-                            buttons[idx].classList.remove('active');
-                        }
+                    var el = buttons[idx++];
+                    if (!el) return;
+                    if (btn.active) {
+                        var on = !!btn.active();
+                        el.classList.toggle('active', on);
+                        el.setAttribute('aria-pressed', on ? 'true' : 'false');
                     }
-                    idx++;
+                    if (btn.enabled) el.disabled = !btn.enabled();
                 });
             });
         }
+        updateToolbarState();
+        refreshToolbar = updateToolbarState;
     }
 
     function bindEditorEvents() {
@@ -1323,6 +1891,55 @@
 
         var pageTreeEl = document.getElementById('page-tree');
         if (pageTreeEl) {
+            // Dropping on empty space moves to the end of the top level.
+            pageTreeEl.addEventListener('dragover', function (e) {
+                if (!dragId || e.target.closest('.tree-item')) return;
+                e.preventDefault();
+                clearDropMarks();
+                pageTreeEl.classList.add('drop-root');
+            });
+            pageTreeEl.addEventListener('dragleave', function (e) {
+                if (e.target === pageTreeEl) pageTreeEl.classList.remove('drop-root');
+            });
+            pageTreeEl.addEventListener('drop', function (e) {
+                if (!dragId || e.target.closest('.tree-item')) return;
+                e.preventDefault();
+                var id = dragId;
+                dragId = null;
+                clearDropMarks();
+                moveDocument(id, '', '');
+            });
+            document.getElementById('btn-close-move').addEventListener('click', closeMovePicker);
+            document.getElementById('move-modal').addEventListener('mousedown', function (e) {
+                if (e.target.id === 'move-modal') closeMovePicker();
+            });
+            document.getElementById('move-modal').addEventListener('keydown', function (e) {
+                if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    var opts = Array.prototype.slice.call(document.querySelectorAll('#move-list .move-option:not([disabled])'));
+                    var i = opts.indexOf(document.activeElement);
+                    var next = opts[(i + (e.key === 'ArrowDown' ? 1 : -1) + opts.length) % opts.length];
+                    if (next) next.focus();
+                }
+            });
+
+            // Double-click or F2 renames in place.
+            pageTreeEl.addEventListener('dblclick', function (e) {
+                var item = e.target.closest('.tree-item');
+                if (!item || e.target.closest('.tree-toggle')) return;
+                e.preventDefault();
+                startInlineRename(item.dataset.id);
+            });
+            pageTreeEl.addEventListener('keydown', onTreeKeydown);
+            bindMenuKeys(document.getElementById('context-menu'));
+            bindMenuKeys(document.getElementById('ws-context-menu'));
+            pageTreeEl.addEventListener('keydown', function (e) {
+                if (e.key !== 'F2') return;
+                var item = e.target.closest('.tree-item') || pageTreeEl.querySelector('.tree-item.selected');
+                if (!item) return;
+                e.preventDefault();
+                startInlineRename(item.dataset.id);
+            });
             pageTreeEl.addEventListener('contextmenu', function (e) {
                 if (e.target.closest('.tree-item')) return;
                 e.preventDefault();
@@ -1330,7 +1947,11 @@
             });
         }
 
-        // Capture phase Ctrl+S for save
+        // Global shortcuts: Ctrl+N new page, Ctrl+K search, Ctrl+Shift+P
+        // publish, Esc closes menus and dialogs.
+        document.addEventListener('keydown', onGlobalKeydown);
+
+        // Capture phase Ctrl+S for save (prevent browser default)
         document.addEventListener('keydown', function (e) {
             if ((e.ctrlKey || e.metaKey) && e.key === 's') {
                 e.preventDefault();
@@ -1348,7 +1969,8 @@
             showWorkspacesView(workspaces);
         });
 
-        document.getElementById('btn-sync').addEventListener('click', triggerSync);
+        document.getElementById('btn-sync').addEventListener('click', function () { triggerSync(); });
+        document.getElementById('btn-open-drive').addEventListener('click', openWorkspaceInDrive);
         document.getElementById('btn-publish').addEventListener('click', publishCurrentDoc);
 
         document.getElementById('btn-share').addEventListener('click', function () {
@@ -1357,118 +1979,427 @@
         });
 
         document.getElementById('btn-history').addEventListener('click', openVersionHistory);
+
+        document.getElementById('btn-dismiss-draft-hint').addEventListener('click', function () {
+            draftHintDismissed = true;
+            renderDocStatus();
+            window.HexAPI.call('SetUIState', 'draft-hint-dismissed', '1').catch(function (e) { console.error('SetUIState:', errorMessage(e)); });
+        });
+    }
+
+    // === Text size (Ctrl+scroll, Ctrl+= / Ctrl+- / Ctrl+0) ===
+    //
+    // Scales the page text only, like Notepad, not the whole window: WebView2's
+    // own zoom (off in Wails by default) would also scale the sidebar and toolbar.
+    // Remembered per user via UI state.
+
+    var TEXT_ZOOM_KEY = 'editor-text-zoom';
+    var TEXT_ZOOM_MIN = 0.5, TEXT_ZOOM_MAX = 3, TEXT_ZOOM_STEP = 0.1;
+    var textZoom = 1;
+    var textZoomSaveTimer = null, textZoomHideTimer = null;
+
+    function applyTextZoom(z, announce) {
+        z = Math.round(Math.max(TEXT_ZOOM_MIN, Math.min(TEXT_ZOOM_MAX, z)) * 10) / 10;
+        textZoom = z;
+        document.documentElement.style.setProperty('--editor-zoom', String(z));
+        if (!announce) return;
+
+        var el = document.getElementById('text-zoom-indicator');
+        if (!el) {
+            el = document.createElement('div');
+            el.id = 'text-zoom-indicator';
+            el.className = 'text-zoom-indicator';
+            el.setAttribute('role', 'status');
+            document.body.appendChild(el);
+        }
+        el.textContent = 'Text size ' + Math.round(z * 100) + '%';
+        el.classList.add('is-visible');
+        clearTimeout(textZoomHideTimer);
+        textZoomHideTimer = setTimeout(function () { el.classList.remove('is-visible'); }, 1200);
+
+        clearTimeout(textZoomSaveTimer);
+        textZoomSaveTimer = setTimeout(function () {
+            window.HexAPI.call('SetUIState', TEXT_ZOOM_KEY, String(textZoom))
+                .catch(function (e) { console.error('SetUIState:', errorMessage(e)); });
+        }, 500);
+    }
+
+    function stepTextZoom(direction) {
+        applyTextZoom(direction === 0 ? 1 : textZoom + direction * TEXT_ZOOM_STEP, true);
+    }
+
+    function bindTextZoom() {
+        var container = document.getElementById('editor-container');
+        if (!container) return;
+        // Trackpads send many small deltas (and a pinch arrives as Ctrl+wheel),
+        // so steps come from accumulated distance: one mouse-wheel notch = one step.
+        var acc = 0;
+        container.addEventListener('wheel', function (e) {
+            if (!(e.ctrlKey || e.metaKey)) return;
+            e.preventDefault();
+            // A Windows mouse-wheel notch is deltaY 100 (or 3 lines): one 10% step, like Notepad.
+            acc += e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
+            while (Math.abs(acc) >= 100) {
+                stepTextZoom(acc < 0 ? 1 : -1);
+                acc -= acc < 0 ? -100 : 100;
+            }
+        }, { passive: false });
+    }
+
+    function onGlobalKeydown(e) {
+        if (sheetResolve) return; // the confirmation sheet handles its own keys
+        var mod = e.ctrlKey || e.metaKey;
+        var inEditorView = currentView() === 'view-editor';
+
+        if (e.key === 'Escape') {
+            if (closeTopLayer()) e.preventDefault();
+            return;
+        }
+        if (!mod || !inEditorView) return;
+        var key = e.key.toLowerCase();
+
+        if (!e.altKey && (key === '=' || key === '+' || key === '-' || key === '_' || key === '0')) {
+            e.preventDefault();
+            stepTextZoom(key === '0' ? 0 : (key === '-' || key === '_') ? -1 : 1);
+            return;
+        }
+
+        if (key === 'n' && !e.shiftKey && !e.altKey) {
+            e.preventDefault(); // WebView2 would open a new window
+            var cur = currentDocId ? findDoc(currentDocId) : null;
+            createDocument(cur ? (cur.parentId || '') : '', false);
+        } else if (key === 'k' && !e.shiftKey && !e.altKey) {
+            e.preventDefault();
+            var search = document.getElementById('search-input');
+            search.focus();
+            search.select();
+        } else if (key === 'p' && e.shiftKey) {
+            e.preventDefault();
+            var btn = document.getElementById('btn-publish');
+            if (currentDocId && btn.style.display !== 'none' && !btn.disabled) publishCurrentDoc();
+        }
+    }
+
+    // closeTopLayer closes the topmost open menu, search result list or
+    // dialog. Returns whether anything was closed.
+    function closeTopLayer() {
+        var menus = ['context-menu', 'ws-context-menu'].map(function (id) { return document.getElementById(id); })
+            .filter(function (m) { return m && !m.classList.contains('hidden'); });
+        if (menus.length) {
+            menus.forEach(function (m) { m.classList.add('hidden'); });
+            restoreMenuFocus();
+            return true;
+        }
+        var results = document.getElementById('search-results');
+        if (!results.classList.contains('hidden')) {
+            results.classList.add('hidden');
+            document.getElementById('search-input').blur();
+            return true;
+        }
+        var conflict = document.getElementById('conflict-modal');
+        if (conflict && !conflict.classList.contains('hidden')) {
+            closeConflictModal();
+            return true;
+        }
+        // The prompt modal (#hex-prompt-modal) and ue-links' own dialogs
+        // handle Esc themselves.
+        var modals = ['move-modal', 'history-modal', 'sharing-modal', 'settings-modal', 'ue-join-modal'];
+        for (var i = 0; i < modals.length; i++) {
+            var m = document.getElementById(modals[i]);
+            if (m && !m.classList.contains('hidden')) {
+                m.classList.add('hidden');
+                return true;
+            }
+        }
+        return false;
     }
 
     // === Sync, Publish & Conflict Resolution ===
-    async function triggerSync() {
+    // triggerSync pulls published pages from Drive. opts.quiet (automatic
+    // refreshes) shows a toast only when something changed and reports
+    // failures in the status bar instead of a toast. Concurrent calls share
+    // one refresh.
+    function triggerSync(opts) {
+        var quiet = !!(opts && opts.quiet === true);
+        if (refreshInFlight) return refreshInFlight;
+        refreshInFlight = runRefresh(quiet).finally(function () { refreshInFlight = null; });
+        return refreshInFlight;
+    }
+
+    async function runRefresh(quiet) {
         var syncBtn = document.getElementById('btn-sync');
         var statusEl = document.getElementById('sync-status-text');
+        // Save pending typing first: a saved edit makes the page a draft, and
+        // a refresh never overwrites drafts. Not while the AI/external update
+        // banner waits for the user's choice: saving then would write the
+        // typing over the AI's edit behind the banner's back. The edit is
+        // already a draft in the DB, so the refresh leaves the page alone.
+        if (currentDocId && window.__hexnoteHasUnsaved && !pendingExternalUpdate) await saveNow();
+        lastRefreshAt = Date.now();
         syncBtn.classList.add('syncing');
-        statusEl.textContent = 'Refreshing...';
+        statusEl.textContent = 'Refreshing from Drive\u2026';
         try {
-            await window.HexAPI.call('TriggerSync');
-            statusEl.textContent = 'Up to date';
+            var sum = await window.HexAPI.call('TriggerSync');
+            // The backend returns {updatedIds, deletedIds, detachedIds}; older
+            // builds returned {updated, removed, detached}.
+            var updated = (sum && (sum.updatedIds || sum.updated)) || [];
+            var removedCount = ((sum && (sum.deletedIds || sum.removed)) || []).length;
+            var detachedCount = ((sum && (sum.detachedIds || sum.detached)) || []).length;
+            statusEl.textContent = 'Refreshed from Drive at ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
             updateRemoteUpdatesBadge(0, []);
-            showToast('Refreshed from Drive', 'success');
             await loadTree();
+            if (updated.length) {
+                showToast(updated.length === 1 ? '1 page updated from Drive' : updated.length + ' pages updated from Drive', 'info');
+            } else if (!quiet && !removedCount && !detachedCount) {
+                showToast('Already up to date', 'success', 2500);
+            }
         } catch (e) {
-            statusEl.textContent = 'Refresh error';
-            showToast('Refresh failed: ' + (e.message || e), 'error');
+            if (quiet) {
+                console.error('[auto-refresh]', errorMessage(e));
+                statusEl.textContent = errorCode(e) === 'ERR_OFFLINE'
+                    ? 'Offline. Your pages are saved on this PC.'
+                    : 'Couldn\u2019t refresh from Drive';
+            } else {
+                statusEl.textContent = 'Couldn\u2019t refresh from Drive';
+                showError('refresh from Drive', e, triggerSync);
+            }
         } finally {
             syncBtn.classList.remove('syncing');
         }
     }
 
+    // scheduleAutoRefresh (re)starts the periodic refresh timer.
+    function scheduleAutoRefresh() {
+        clearInterval(refreshTimer);
+        refreshTimer = null;
+        if (syncIntervalSecs > 0) {
+            refreshTimer = setInterval(function () { autoRefresh('timer'); }, syncIntervalSecs * 1000);
+        }
+    }
+
+    // autoRefresh refreshes quietly while a workspace is open. Focus-triggered
+    // refreshes are throttled to one a minute.
+    function autoRefresh(reason) {
+        if (currentView() !== 'view-editor' || !activeWorkspace) return;
+        if (reason === 'focus' && Date.now() - lastRefreshAt < 60000) return;
+        triggerSync({ quiet: true });
+    }
+
+    function isOpenPageClean() {
+        return !window.__hexnoteHasUnsaved && saveState === 'saved' &&
+            !!currentDocMeta && currentDocMeta.status === 'published';
+    }
+
+    // reloadCurrentDoc shows the stored version of the open page (after a
+    // teammate's change came in from Drive).
+    async function reloadCurrentDoc() {
+        var id = currentDocId;
+        try {
+            var doc = await window.HexAPI.call('GetDocument', id);
+            if (id !== currentDocId || !isOpenPageClean()) return; // user moved on or started typing
+            applyDocToEditor(doc);
+        } catch (e) {
+            console.error('reloadCurrentDoc:', errorMessage(e));
+        }
+    }
+
     async function publishCurrentDoc() {
         if (!currentDocId) return;
-        await saveNow();
         var btn = document.getElementById('btn-publish');
         btn.disabled = true;
         btn.textContent = 'Publishing...';
         try {
-            await window.HexAPI.call('PublishDocument', currentDocId);
-            showToast('Published to Drive', 'success');
-            btn.style.display = 'none';
-            await loadTree();
-        } catch (e) {
-            if (e && e.conflict) {
-                openConflictModal(currentDocId, e.conflict);
-            } else {
-                showToast('Publish failed: ' + (e.message || e), 'error');
-            }
+            await publishDocument(currentDocId);
         } finally {
             btn.disabled = false;
-            if (btn.style.display !== 'none') {
-                btn.textContent = 'Publish Changes';
-            } else {
-                btn.textContent = 'Publish';
-            }
+            renderDocStatus();
         }
     }
 
-    function openConflictModal(docId, conflict) {
-        pendingConflict = { docId: docId, conflict: conflict };
+    // publishDocument publishes a page or folder (saving the open page first)
+    // and reports whether it succeeded. A newer teammate version on Drive
+    // opens the conflict dialog instead.
+    async function publishDocument(id) {
+        if (id === currentDocId) await saveNow();
+        try {
+            var doc = await window.HexAPI.call('PublishDocument', id);
+            if (id === currentDocId) setDocMeta(doc);
+            showToast(doc && doc.isFolder ? 'Folder published to Drive' : 'Published to Drive', 'success');
+            await loadTree();
+            return true;
+        } catch (e) {
+            var info = conflictInfo(e);
+            if (info) { await openConflictModal(id, info); return false; }
+            showError('publish', e, function () { publishDocument(id); });
+            return false;
+        }
+    }
+
+    // conflictInfo reads a publish conflict from an error, or returns null.
+    // The backend reports it as a PublishConflictError: over Wails the
+    // message is 'PUBLISH_CONFLICT:{json}', over the daemon an HTTP 409 with
+    // {conflict}; HexAPI.call puts the parsed object on e.conflict either way.
+    // 'ERR_CONFLICT: {"by","at"}' is the older form.
+    function conflictInfo(e) {
+        var c = e && e.conflict;
+        if (c && typeof c === 'object') {
+            return { by: c.lastModifyingUser || c.by || '', at: c.remoteModifiedAt || c.at || '', remoteContent: c.remoteContent };
+        }
+        if (errorCode(e) !== 'ERR_CONFLICT') return null;
+        var j = {};
+        try { j = JSON.parse(errorMessage(e).replace(/^ERR_CONFLICT:\s*/, '')) || {}; } catch (err) { /* keep defaults */ }
+        return { by: j.by || j.lastModifyingUser || '', at: j.at || j.remoteModifiedAt || '', remoteContent: j.remoteContent };
+    }
+
+    // openConflictModal runs when Publish finds a newer version on Drive than
+    // the one this PC last saw. It shows both versions side by side; the user
+    // picks: overwrite theirs, load theirs (discarding local edits after a
+    // second confirmation), or keep both.
+    async function openConflictModal(docId, info) {
+        var who = info.by || 'A collaborator';
+        pendingConflict = { docId: docId, who: who, info: info };
         var modal = document.getElementById('conflict-modal');
         var metaEl = document.getElementById('conflict-meta');
         var localEl = document.getElementById('conflict-local-content');
         var remoteEl = document.getElementById('conflict-remote-content');
 
-        var who = conflict.lastModifyingUser || 'A collaborator';
-        var when = conflict.remoteModifiedAt ? new Date(conflict.remoteModifiedAt).toLocaleString() : 'recently';
-        metaEl.textContent = who + ' updated this page on Google Drive (' + when + ') after your last sync. Choose how to resolve:';
+        var doc = findDoc(docId);
+        var title = doc ? doc.title : 'this page';
+        var when = info.at ? new Date(info.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '';
+        metaEl.textContent = who + ' published a newer version of \u201c' + title + '\u201d' + (when ? ' (' + when + ')' : '') +
+            ' after this PC last refreshed the page. Publishing now would replace their text with yours.';
 
-        localEl.textContent = editor ? editor.storage.markdown.getMarkdown() : lastKnownContent;
-        remoteEl.textContent = conflict.remoteContent != null ? conflict.remoteContent : '(Unable to load remote preview)';
+        if (docId === currentDocId && editor) {
+            localEl.textContent = editorMarkdown();
+        } else {
+            localEl.textContent = '';
+            try {
+                var local = await window.HexAPI.call('GetDocument', docId);
+                localEl.textContent = (local && local.content) || '';
+            } catch (e) { localEl.textContent = '(Preview not available)'; }
+        }
+        remoteEl.textContent = info.remoteContent != null ? info.remoteContent : '(Preview not available)';
 
         modal.classList.remove('hidden');
+        // Cancel first, so Enter never overwrites a teammate's text by accident.
+        // (bindModalFocus returns focus to the opener when the modal closes.)
+        document.getElementById('btn-conflict-cancel').focus();
+    }
+
+    function closeConflictModal() {
+        document.getElementById('conflict-modal').classList.add('hidden');
+        pendingConflict = null;
+    }
+
+    // discardAndLoadTheirs replaces this PC's unpublished edits with the
+    // version on Drive, after a second confirmation (the edits cannot be
+    // recovered). Resolves true when the page was replaced.
+    async function discardAndLoadTheirs(docId, who) {
+        var doc = findDoc(docId);
+        var title = doc ? doc.title : 'this page';
+        var sure = await askConfirm('Discard your unpublished edits?',
+            'Your changes to \u201c' + title + '\u201d are replaced by ' + who + '\u2019s version. They cannot be recovered.',
+            'Discard my edits', true);
+        if (!sure) return false;
+        try {
+            var theirs = await window.HexAPI.call('DiscardDraftAndPull', docId);
+            if (docId === currentDocId) applyDocToEditor(theirs);
+            await loadTree();
+            showToast('Loaded ' + who + '\u2019s version', 'success');
+            return true;
+        } catch (e) {
+            showError('load their version', e);
+            return false;
+        }
     }
 
     function bindConflictModalEvents() {
         var modal = document.getElementById('conflict-modal');
-        function closeConflictModal() {
-            modal.classList.add('hidden');
-            pendingConflict = null;
-        }
-
         document.getElementById('btn-close-conflict').addEventListener('click', closeConflictModal);
         document.getElementById('btn-conflict-cancel').addEventListener('click', closeConflictModal);
+        modal.addEventListener('mousedown', function (e) {
+            if (e.target === modal) closeConflictModal();
+        });
 
+        // Overwrite: publish this PC's version over theirs. Theirs stays in
+        // Drive's version history.
         document.getElementById('btn-conflict-overwrite').addEventListener('click', async function () {
             if (!pendingConflict) return;
             var docId = pendingConflict.docId;
+            var who = pendingConflict.who;
             var btn = this;
             btn.disabled = true;
             try {
-                await window.HexAPI.call('ForcePublishDocument', docId);
+                var pub = await window.HexAPI.call('ForcePublishDocument', docId);
+                if (docId === currentDocId && pub) setDocMeta(pub);
                 closeConflictModal();
-                var pubBtn = document.getElementById('btn-publish');
-                if (pubBtn) pubBtn.style.display = 'none';
-                showToast('Overwrote Google Drive with your local draft', 'success');
                 await loadTree();
+                showToast('Published. ' + who + '\u2019s version is still in Version History.', 'success', 6000);
             } catch (e) {
-                showToast('Force publish failed: ' + (e.message || e), 'error');
+                showError('publish', e);
             } finally {
                 btn.disabled = false;
             }
         });
 
+        // Load theirs: discard this PC's edits (asks again first).
         document.getElementById('btn-conflict-pull').addEventListener('click', async function () {
+            if (!pendingConflict) return;
+            var docId = pendingConflict.docId;
+            var who = pendingConflict.who;
+            var btn = this;
+            btn.disabled = true;
+            try {
+                if (await discardAndLoadTheirs(docId, who)) closeConflictModal();
+            } finally {
+                btn.disabled = false;
+            }
+        });
+
+        // Keep both: this PC's text becomes a new "(my version)" draft and
+        // the original page takes their version.
+        document.getElementById('btn-conflict-both').addEventListener('click', async function () {
             if (!pendingConflict) return;
             var docId = pendingConflict.docId;
             var btn = this;
             btn.disabled = true;
             try {
-                var updated = await window.HexAPI.call('DiscardDraftAndPull', docId);
+                var mine = await window.HexAPI.call('KeepBothVersions', docId);
+                if (docId === currentDocId) applyDocToEditor(await window.HexAPI.call('GetDocument', docId));
                 closeConflictModal();
-                applyDocumentToEditorAtomically(updated);
-                showToast('Replaced local draft with Google Drive version', 'info');
                 await loadTree();
+                if (mine) {
+                    showToast('Your text is saved as \u201c' + mine.title + '\u201d (not published yet).', 'success', 8000,
+                        { label: 'Open', run: function () { selectDocument(mine.id); } });
+                }
             } catch (e) {
-                showToast('Failed to pull remote version: ' + (e.message || e), 'error');
+                showError('keep both versions', e);
             } finally {
                 btn.disabled = false;
             }
         });
+    }
+
+    // renameDocument changes only the title of a page or folder. A folder
+    // rename goes to Drive right away when possible.
+    async function renameDocument(doc, title) {
+        var isCurrent = currentDocId === doc.id;
+        // Flush pending body edits first so the rename cannot race them.
+        if (isCurrent) await saveNow();
+        try {
+            var updated = await window.HexAPI.call('RenameDocument', doc.id, title);
+            if (isCurrent) {
+                document.getElementById('doc-title').value = updated.title;
+                lastKnownTitle = updated.title;
+                setDocMeta(updated);
+            }
+            if (updated.isFolder && updated.driveFileId && updated.status === 'draft') {
+                showToast('Renamed on this PC. Publish the folder to rename it on Drive.', 'warning', 6000);
+            }
+            await loadTree();
+        } catch (e) {
+            showError('rename', e);
+        }
     }
 
     // === Sharing Modal ===
@@ -1487,7 +2418,7 @@
                 showToast('Invitation sent to ' + email, 'success');
                 loadMembers();
             } catch (e) {
-                showToast('Error sharing: ' + (e.message || e), 'error');
+                showError('share the workspace', e);
             }
         });
     }
@@ -1507,13 +2438,22 @@
                     (m.displayName ? '<br><span class="text-muted">' + escapeHtml(m.email) + '</span>' : '') +
                     '</div>' +
                     '<span class="member-role">' + escapeHtml(m.role) + '</span>' +
-                    (m.role !== 'owner' ? '<button class="btn-icon btn-danger member-remove" data-email="' + escapeHtml(m.email) + '">&times;</button>' : '') +
+                    (m.role !== 'owner' ? '<button class="btn-icon btn-danger member-remove" data-email="' + escapeHtml(m.email) + '" title="Remove access" aria-label="Remove ' + escapeHtml(m.email) + '">&times;</button>' : '') +
                     '</div>';
             }).join('');
 
             listEl.querySelectorAll('.member-remove').forEach(function (btn) {
                 btn.addEventListener('click', async function () {
-                    await window.HexAPI.call('RemoveWorkspaceMember', activeWorkspace.id, btn.dataset.email);
+                    var email = btn.dataset.email;
+                    var ok = await askConfirm('Remove ' + email + '?',
+                        'They lose access to this workspace’s Google Drive folder and stop seeing its pages. You can invite them again later.',
+                        'Remove access', true);
+                    if (!ok) return;
+                    try {
+                        await window.HexAPI.call('RemoveWorkspaceMember', activeWorkspace.id, email);
+                    } catch (e) {
+                        showError('remove ' + email, e);
+                    }
                     loadMembers();
                 });
             });
@@ -1539,17 +2479,18 @@
         try {
             var revisions = await window.HexAPI.call('GetVersionHistory', currentDocId);
             if (!revisions || revisions.length === 0) {
-                listEl.innerHTML = '<p class="history-empty">No version history available. Sync to Drive first to enable version tracking.</p>';
+                listEl.innerHTML = '<p class="history-empty">No versions yet. Every publish saves a version on Google Drive.</p>';
                 return;
             }
             listEl.innerHTML = revisions.map(function (r) {
                 var date = new Date(r.modifiedTime).toLocaleString();
                 var user = r.lastModifyingUser || 'Unknown';
-                var sizeKB = Math.round((r.size || 0) / 1024);
+                var size = r.size || 0;
+                var sizeText = size < 1024 ? size + ' bytes' : Math.round(size / 1024) + ' KB';
                 return '<button class="history-item" data-rev="' + escapeHtml(r.revisionId) + '">' +
                     '<span class="history-item-date">' + escapeHtml(date) + '</span>' +
                     '<span class="history-item-user">' + escapeHtml(user) + '</span>' +
-                    '<span class="history-item-size">' + sizeKB + ' KB</span>' +
+                    '<span class="history-item-size">' + sizeText + '</span>' +
                     '</button>';
             }).join('');
 
@@ -1560,17 +2501,21 @@
                     selectedRevisionId = btn.dataset.rev;
                     previewEl.classList.remove('hidden');
                     document.getElementById('history-preview-date').textContent = btn.querySelector('.history-item-date').textContent;
-                    document.getElementById('history-preview-content').textContent = 'Loading...';
+                    setPreviewStatus('Loading\u2026');
                     try {
                         var content = await window.HexAPI.call('PreviewRevision', currentDocId, selectedRevisionId);
-                        document.getElementById('history-preview-content').textContent = content;
+                        if (selectedRevisionId !== btn.dataset.rev) return; // another version was picked meanwhile
+                        setPreviewStatus('');
+                        showPreviewMarkdown(content);
                     } catch (e) {
-                        document.getElementById('history-preview-content').textContent = 'Error loading revision: ' + (e.message || e);
+                        console.error('PreviewRevision:', errorMessage(e));
+                        setPreviewStatus(describeError(e, 'load this version').text);
                     }
                 });
             });
         } catch (e) {
-            listEl.innerHTML = '<p class="history-empty">' + escapeHtml(e.message || 'Error loading history') + '</p>';
+            console.error('GetVersionHistory:', errorMessage(e));
+            listEl.innerHTML = '<p class="history-empty">' + escapeHtml(describeError(e, 'load version history').text) + '</p>';
         }
     }
 
@@ -1581,15 +2526,32 @@
 
         document.getElementById('btn-restore-version').addEventListener('click', async function () {
             if (!currentDocId || !selectedRevisionId) return;
-            var ok = await showConfirmModal('Restore Version', 'Restore this version? Your current content will be replaced.', 'Restore', false);
-            if (!ok) return;
+            var when = document.getElementById('history-preview-date').textContent;
+            var meta = currentDocMeta || {};
+            var keepNote = meta.status === 'draft'
+                ? ' Your unpublished edits are first saved as a separate draft page, so nothing is lost.'
+                : ' The current text stays in this list as the newest version.';
+            if (!(await askConfirm('Restore this version?',
+                'The page text is replaced with the version from ' + when + '.' + keepNote +
+                ' The restored text stays on this PC until you publish it.',
+                'Restore'))) return;
             try {
-                var doc = await window.HexAPI.call('RestoreVersion', currentDocId, selectedRevisionId);
-                applyDocumentToEditorAtomically(doc);
+                if (window.__hexnoteHasUnsaved) await saveNow();
+                var res = await window.HexAPI.call('RestoreVersion', currentDocId, selectedRevisionId);
+                // RestoreVersion returns {document, backupId?, backupTitle?}
+                // (older builds returned the document itself).
+                var doc = (res && res.document) ? res.document : res;
+                applyDocToEditor(doc);
                 document.getElementById('history-modal').classList.add('hidden');
-                showToast('Version restored', 'success');
+                await loadTree();
+                if (res && res.backupId) {
+                    showToast('Version restored. Your previous text is in “' + res.backupTitle + '”.', 'success', 8000,
+                        { label: 'Open', run: function () { selectDocument(res.backupId); } });
+                } else {
+                    showToast('Version restored', 'success');
+                }
             } catch (e) {
-                showToast('Error restoring version: ' + (e.message || e), 'error');
+                showError('restore this version', e);
             }
         });
     }
@@ -1601,9 +2563,10 @@
                 var s = await window.HexAPI.call('GetSettings');
                 document.getElementById('setting-theme').value = (s && s.theme) || 'system';
                 document.getElementById('setting-autosave').value = (s && s.autoSaveDelaySecs) || 2;
+                document.getElementById('setting-sync-interval').value = (s && typeof s.syncIntervalSecs === 'number') ? s.syncIntervalSecs : 120;
                 document.getElementById('settings-modal').classList.remove('hidden');
             } catch (e) {
-                showToast('Error loading settings', 'error');
+                showError('open settings', e);
             }
         });
 
@@ -1611,17 +2574,27 @@
             document.getElementById('settings-modal').classList.add('hidden');
         });
 
+        document.getElementById('btn-settings-signout').addEventListener('click', doSignOut);
+        document.getElementById('btn-settings-credentials').addEventListener('click', async function () {
+            await leaveEditor();
+            showCredentialsView(true); // set up or change the user's own credentials
+        });
+
         document.getElementById('btn-save-settings').addEventListener('click', async function () {
             var theme = document.getElementById('setting-theme').value;
             var autosave = parseInt(document.getElementById('setting-autosave').value, 10) || 2;
+            var interval = parseInt(document.getElementById('setting-sync-interval').value, 10);
+            if (isNaN(interval) || interval < 0) interval = 120;
             try {
-                await window.HexAPI.call('UpdateSettings', 0, theme, autosave);
+                var saved = await window.HexAPI.call('UpdateSettings', interval, theme, autosave);
                 applyTheme(theme);
                 autoSaveDelay = autosave * 1000;
+                syncIntervalSecs = saved && typeof saved.syncIntervalSecs === 'number' ? saved.syncIntervalSecs : interval;
+                scheduleAutoRefresh();
                 document.getElementById('settings-modal').classList.add('hidden');
                 showToast('Settings saved', 'success');
             } catch (e) {
-                showToast('Error saving settings: ' + (e.message || e), 'error');
+                showError('save settings', e);
             }
         });
 
@@ -1641,8 +2614,9 @@
                 }
                 if (path) showToast('Exported to: ' + path, 'success', 6000);
             } catch (e) {
-                if (e.message && e.message.indexOf('no folder selected') >= 0) return;
-                showToast('Export failed: ' + (e.message || e), 'error');
+                // Wails rejects with a plain string, so check the text, not e.message.
+                if (errorMessage(e).indexOf('no folder selected') >= 0) return; // user cancelled
+                showError('export the workspace', e);
             }
         });
     }
@@ -1662,18 +2636,127 @@
 
     function renderTree() {
         var pageTree = document.getElementById('page-tree');
+        // Re-rendering replaces the items; keep keyboard focus where it was.
+        var active = document.activeElement;
+        var refocusId = active && active.classList && active.classList.contains('tree-item') ? active.dataset.id : null;
         pageTree.innerHTML = '';
         if (!tree || tree.length === 0) return;
         tree.forEach(function (node) {
             if (node.document.isFolder && node.document.title.toLowerCase() === 'assets') return;
             pageTree.appendChild(renderNode(node, 0));
         });
+        // One item is in the Tab order: the focused, selected or first one.
+        var target = (refocusId && treeItemEl(refocusId)) || pageTree.querySelector('.tree-item.selected') || pageTree.querySelector('.tree-item');
+        if (target) {
+            target.tabIndex = 0;
+            if (refocusId) target.focus();
+        }
+    }
+
+    function treeItemEl(id) {
+        return document.querySelector('#page-tree .tree-item[data-id="' + cssEscape(id) + '"]');
+    }
+
+    function focusTreeItem(el) {
+        if (!el) return;
+        document.querySelectorAll('#page-tree .tree-item').forEach(function (n) { n.tabIndex = -1; });
+        el.tabIndex = 0;
+        el.focus();
+    }
+
+    // onTreeKeydown implements the tree keyboard pattern: arrows move and
+    // expand/collapse, Enter/Space opens, Delete deletes, Shift+F10 or the
+    // Menu key opens the context menu. (F2 renames; see bindEditorEvents.)
+    function onTreeKeydown(e) {
+        var item = e.target.closest && e.target.closest('.tree-item');
+        if (!item || e.target.tagName === 'INPUT') return;
+        var doc = findDoc(item.dataset.id);
+        if (!doc) return;
+        var items = Array.prototype.slice.call(document.querySelectorAll('#page-tree .tree-item'));
+        var i = items.indexOf(item);
+        var expanded = expandedFolders.has(doc.id);
+
+        switch (e.key) {
+            case 'ArrowDown': focusTreeItem(items[Math.min(i + 1, items.length - 1)]); break;
+            case 'ArrowUp': focusTreeItem(items[Math.max(i - 1, 0)]); break;
+            case 'Home': focusTreeItem(items[0]); break;
+            case 'End': focusTreeItem(items[items.length - 1]); break;
+            case 'ArrowRight':
+                if (doc.isFolder && !expanded) toggleFolder(doc.id);
+                else if (doc.isFolder) focusTreeItem(items[i + 1] && isDescendant(items[i + 1].dataset.id, doc.id) ? items[i + 1] : item);
+                break;
+            case 'ArrowLeft':
+                if (doc.isFolder && expanded) toggleFolder(doc.id);
+                else if (doc.parentId) focusTreeItem(treeItemEl(doc.parentId));
+                break;
+            case 'Enter':
+            case ' ':
+                if (doc.isFolder) toggleFolder(doc.id); else selectDocument(doc.id);
+                break;
+            case 'Delete':
+                deleteDocument(doc);
+                break;
+            case 'ContextMenu':
+                showContextMenu(anchorEvent(item), doc, true);
+                break;
+            case 'F10':
+                if (!e.shiftKey) return;
+                showContextMenu(anchorEvent(item), doc, true);
+                break;
+            default:
+                return;
+        }
+        e.preventDefault();
+    }
+
+    // anchorEvent fakes a mouse position just below an element, for menus
+    // opened from the keyboard.
+    function anchorEvent(el) {
+        var r = el.getBoundingClientRect();
+        return { clientX: Math.round(r.left + 24), clientY: Math.round(r.bottom) };
+    }
+
+    // Keyboard support shared by the context menus: arrows move between
+    // visible items; focus returns to where the menu was opened from.
+    var menuReturnFocus = null;
+
+    function focusMenu(menu) {
+        var first = visibleMenuItems(menu)[0];
+        if (first) first.focus();
+    }
+
+    function visibleMenuItems(menu) {
+        return Array.prototype.slice.call(menu.querySelectorAll('button')).filter(function (b) { return b.style.display !== 'none'; });
+    }
+
+    function bindMenuKeys(menu) {
+        menu.addEventListener('keydown', function (e) {
+            var items = visibleMenuItems(menu);
+            var i = items.indexOf(document.activeElement);
+            if (e.key === 'ArrowDown') { e.preventDefault(); items[(i + 1) % items.length].focus(); }
+            else if (e.key === 'ArrowUp') { e.preventDefault(); items[(i - 1 + items.length) % items.length].focus(); }
+            else if (e.key === 'Home') { e.preventDefault(); items[0].focus(); }
+            else if (e.key === 'End') { e.preventDefault(); items[items.length - 1].focus(); }
+            else if (e.key === 'Tab') { e.preventDefault(); closeTopLayer(); }
+        });
+    }
+
+    function restoreMenuFocus() {
+        var el = menuReturnFocus;
+        menuReturnFocus = null;
+        if (el && document.body.contains(el)) el.focus();
     }
 
     function renderNode(node, depth) {
         var doc = node.document;
         var el = document.createElement('div');
         el.className = 'tree-item' + (doc.id === currentDocId ? ' selected' : '');
+        el.dataset.id = doc.id;
+        el.setAttribute('role', 'treeitem');
+        el.setAttribute('aria-level', String(depth + 1));
+        el.setAttribute('aria-selected', doc.id === currentDocId ? 'true' : 'false');
+        el.tabIndex = -1;
+        // 18px per level (not 20) keeps deep trees readable in the narrow UE pane.
         el.style.paddingLeft = (12 + depth * 18) + 'px';
 
         var isExpanded = expandedFolders.has(doc.id);
@@ -1687,12 +2770,14 @@
             : '<span class="tree-toggle invisible">\u25B6</span>';
 
         var statusBadge = '';
-        if (!doc.isFolder) {
-            if (doc.status === 'draft' && doc.driveFileId) {
-                statusBadge = '<span class="tree-badge badge-modified" title="Unpublished changes">Modified</span>';
-            } else if (doc.status === 'draft') {
-                statusBadge = '<span class="tree-badge badge-draft" title="Draft">Draft</span>';
-            }
+        if (doc.status === 'draft' && doc.driveFileId) {
+            statusBadge = doc.isFolder
+                ? '<span class="tree-badge badge-modified" title="Renamed on this PC only. Publish the folder to rename it on Drive.">Renamed</span>'
+                : '<span class="tree-badge badge-modified" title="Unpublished changes">Modified</span>';
+        } else if (doc.status === 'draft') {
+            statusBadge = doc.isFolder
+                ? '<span class="tree-badge badge-draft" title="Not on Drive yet. It is created there when you publish a page inside it.">Draft</span>'
+                : '<span class="tree-badge badge-draft" title="Draft">Draft</span>';
         }
         el.innerHTML = toggle + '<span class="tree-icon">' + icon + '</span><span class="tree-label">' + escapeHtml(doc.title || 'Untitled') + '</span>' + statusBadge;
 
@@ -1704,18 +2789,204 @@
             e.preventDefault(); e.stopPropagation();
             showContextMenu(e, doc);
         });
+        bindTreeDrag(el, doc);
 
         var container = document.createElement('div');
         container.className = 'tree-node';
         container.appendChild(el);
 
+        if (doc.isFolder) el.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
         if (doc.isFolder && isExpanded && node.children) {
             var childDiv = document.createElement('div');
             childDiv.className = 'tree-children';
+            childDiv.setAttribute('role', 'group');
             node.children.forEach(function (child) { childDiv.appendChild(renderNode(child, depth + 1)); });
             container.appendChild(childDiv);
         }
         return container;
+    }
+
+    // === Moving pages: drag and drop, and the Move to... picker ===
+    var dragId = null;
+
+    function bindTreeDrag(el, doc) {
+        el.draggable = true;
+        el.addEventListener('dragstart', function (e) {
+            dragId = doc.id;
+            e.dataTransfer.effectAllowed = 'move';
+            e.dataTransfer.setData('application/x-hexnote-doc', doc.id);
+            el.classList.add('dragging');
+        });
+        el.addEventListener('dragend', function () {
+            dragId = null;
+            clearDropMarks();
+        });
+        el.addEventListener('dragover', function (e) {
+            if (!dragId) return;
+            var zone = dropZone(e, el, doc);
+            clearDropMarks();
+            if (!zone) return;
+            e.preventDefault();
+            e.stopPropagation();
+            e.dataTransfer.dropEffect = 'move';
+            el.classList.add('drop-' + zone);
+        });
+        el.addEventListener('drop', function (e) {
+            if (!dragId) return;
+            var zone = dropZone(e, el, doc);
+            var id = dragId;
+            clearDropMarks();
+            if (!zone) return;
+            e.preventDefault();
+            e.stopPropagation();
+            dragId = null;
+            dropOn(id, doc, zone);
+        });
+    }
+
+    // dropZone decides what a drop at the pointer means: 'before' or 'after'
+    // the item (reorder among its siblings), or 'into' a folder (middle half).
+    // Returns null where the drop is not allowed.
+    function dropZone(e, el, target) {
+        if (target.id === dragId || isDescendant(target.id, dragId)) return null;
+        var r = el.getBoundingClientRect();
+        var y = (e.clientY - r.top) / Math.max(r.height, 1);
+        if (target.isFolder) return y < 0.25 ? 'before' : (y > 0.75 ? 'after' : 'into');
+        return y < 0.5 ? 'before' : 'after';
+    }
+
+    function clearDropMarks() {
+        document.querySelectorAll('.tree-item.drop-before, .tree-item.drop-after, .tree-item.drop-into, .tree-item.dragging')
+            .forEach(function (n) { n.classList.remove('drop-before', 'drop-after', 'drop-into', 'dragging'); });
+        document.getElementById('page-tree').classList.remove('drop-root');
+    }
+
+    function siblingsOf(parentId) {
+        var list = [];
+        if (!parentId) list = tree;
+        else (function walk(nodes) {
+            (nodes || []).forEach(function (n) {
+                if (n.document.id === parentId) list = n.children || [];
+                else walk(n.children);
+            });
+        })(tree);
+        return list.map(function (n) { return n.document; });
+    }
+
+    function dropOn(id, target, zone) {
+        var parentId, beforeId;
+        if (zone === 'into') {
+            parentId = target.id;
+            beforeId = '';
+        } else {
+            parentId = target.parentId || '';
+            beforeId = target.id;
+            if (zone === 'after') {
+                var sibs = siblingsOf(parentId);
+                var i = sibs.findIndex(function (d) { return d.id === target.id; });
+                beforeId = (i >= 0 && i + 1 < sibs.length) ? sibs[i + 1].id : '';
+                if (beforeId === id) return; // already right after target
+            }
+        }
+        moveDocument(id, parentId, beforeId);
+    }
+
+    async function moveDocument(id, parentId, beforeId) {
+        try {
+            var moved = await window.HexAPI.call('MoveDocumentTo', id, parentId, beforeId || '');
+            if (parentId) expandedFolders.add(parentId);
+            if (id === currentDocId && moved) setDocMeta(moved);
+            await loadTree();
+        } catch (e) {
+            showError('move', e);
+            await loadTree();
+        }
+    }
+
+    // openMovePicker lists the folders a page or folder can move into.
+    function openMovePicker(doc) {
+        var list = document.getElementById('move-list');
+        document.getElementById('move-title').textContent = 'Move \u201c' + doc.title + '\u201d to\u2026';
+        document.getElementById('move-hint').textContent = doc.driveFileId
+            ? 'It moves on Google Drive too, so teammates see it in the new folder.'
+            : 'It is not published, so it moves on this PC only.';
+        var options = [{ id: '', title: 'Top level of the workspace', depth: 0 }];
+        (function walk(nodes, depth) {
+            (nodes || []).forEach(function (n) {
+                var d = n.document;
+                if (!d.isFolder || d.id === doc.id) return;          // not into itself (or below it)
+                if (depth === 0 && d.title.toLowerCase() === 'assets') return;
+                options.push({ id: d.id, title: d.title, depth: depth + 1 });
+                walk(n.children, depth + 1);
+            });
+        })(tree, 0);
+
+        list.innerHTML = '';
+        options.forEach(function (o) {
+            var b = document.createElement('button');
+            b.className = 'move-option';
+            b.setAttribute('role', 'option');
+            b.style.paddingLeft = (12 + o.depth * 16) + 'px';
+            b.textContent = o.title;
+            var current = (doc.parentId || '') === o.id;
+            if (current) {
+                b.disabled = true;
+                b.textContent += ' (current)';
+            }
+            b.addEventListener('click', function () {
+                closeMovePicker();
+                moveDocument(doc.id, o.id, '');
+            });
+            list.appendChild(b);
+        });
+        document.getElementById('move-modal').classList.remove('hidden');
+        var first = list.querySelector('.move-option:not([disabled])');
+        (first || document.getElementById('btn-close-move')).focus();
+    }
+
+    function closeMovePicker() {
+        document.getElementById('move-modal').classList.add('hidden');
+    }
+
+    // startInlineRename turns a tree item's label into a text field.
+    // Enter or leaving the field commits; Esc cancels.
+    function startInlineRename(id) {
+        var item = document.querySelector('#page-tree .tree-item[data-id="' + cssEscape(id) + '"]');
+        var doc = findDoc(id);
+        if (!item || !doc) return;
+        var label = item.querySelector('.tree-label');
+        var input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'tree-rename-input';
+        input.value = doc.title;
+        input.setAttribute('aria-label', 'New name');
+        label.replaceWith(input);
+        input.focus();
+        input.select();
+
+        var done = false;
+        function finish(commit) {
+            if (done) return;
+            done = true;
+            var title = input.value.trim();
+            if (commit && title && title !== doc.title) {
+                renameDocument(doc, title);
+            } else {
+                renderTree();
+            }
+        }
+        input.addEventListener('keydown', function (e) {
+            e.stopPropagation();
+            if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+            else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+        });
+        input.addEventListener('blur', function () { finish(true); });
+        input.addEventListener('click', function (e) { e.stopPropagation(); });
+        input.addEventListener('dblclick', function (e) { e.stopPropagation(); });
+    }
+
+    function cssEscape(s) {
+        return window.CSS && CSS.escape ? CSS.escape(s) : String(s).replace(/["\\]/g, '\\$&');
     }
 
     function toggleFolder(id) {
@@ -1763,7 +3034,7 @@
                 return;
             }
 
-            if (!findTreeNode(tree, targetId)) {
+            if (!findDoc(targetId)) {
                 await loadTree();
             }
             expandAncestors(tree, targetId);
@@ -1778,6 +3049,11 @@
         var has = tree && tree.length > 0;
         document.getElementById('empty-state').classList.toggle('hidden', has || !!currentDocId);
         document.getElementById('editor-container').classList.toggle('hidden', !currentDocId);
+        // With pages but none open, the desktop layout shows the sidebar to pick
+        // from. In the narrow drawer layout the sidebar is off-screen and the
+        // empty state is hidden, which leaves a blank pane with no toggle, so
+        // open the drawer instead.
+        if (has && !currentDocId && isNarrowDrawerMode()) setSidebarDrawerOpen(true);
     }
 
     async function selectDocument(id) {
@@ -1790,9 +3066,10 @@
         hideDocUpdateBanner();
         try {
             var doc = await window.HexAPI.call('GetDocument', id);
+            if (id !== currentDocId) return; // another page was picked meanwhile
             document.getElementById('editor-container').classList.remove('hidden');
             document.getElementById('empty-state').classList.add('hidden');
-            applyDocumentToEditorAtomically(doc);
+            applyDocToEditor(doc);
             renderTree();
             if (isNarrowDrawerMode()) setSidebarDrawerOpen(false);
         } catch (e) {
@@ -1812,71 +3089,80 @@
             }
         } catch (e) {
             console.error('createDocument error:', e);
-            showToast('Error creating document', 'error');
+            showError(isFolder ? 'create the folder' : 'create the page', e);
         }
     }
 
-    function findTreeNode(nodes, id) {
-        for (var i = 0; i < (nodes || []).length; i++) {
-            if (nodes[i].document.id === id) return nodes[i];
-            var found = findTreeNode(nodes[i].children, id);
-            if (found) return found;
+    // findDoc returns the tree's copy of a document, or null.
+    function findDoc(id) {
+        var found = null;
+        (function walk(nodes) {
+            (nodes || []).forEach(function (n) {
+                if (found) return;
+                if (n.document.id === id) found = n.document;
+                else walk(n.children);
+            });
+        })(tree);
+        return found;
+    }
+
+    // confirmDelete asks before deleting and names what happens on Drive, so
+    // nobody is surprised that teammates lose the page too.
+    function confirmDelete(doc) {
+        if (!doc) return askConfirm('Delete this page?', '', 'Delete', true);
+        if (doc.isFolder) {
+            return askConfirm(
+                'Delete the folder "' + doc.title + '"?',
+                doc.driveFileId
+                    ? 'Everything in it is deleted from the workspace and the folder moves to the Drive trash. Teammates will no longer see it. The folder owner can restore it from Drive for 30 days.'
+                    : 'Everything in it is deleted. Published pages inside move to the Drive trash.',
+                'Delete folder', true);
         }
-        return null;
-    }
-
-    function subtreeHasPublished(node) {
-        if (node.document.driveFileId) return true;
-        return (node.children || []).some(subtreeHasPublished);
-    }
-
-    function deleteWarning(node) {
-        var doc = node.document;
-        var name = '"' + (doc.title || 'Untitled') + '"';
-        var hasChildren = doc.isFolder && node.children && node.children.length > 0;
-        var what = doc.isFolder ? 'folder ' + name + (hasChildren ? ' and everything inside it' : '') : name;
-        if (subtreeHasPublished(node)) {
-            return 'Delete ' + what + ' for everyone?\n\n' +
-                "Published pages will be moved to the Google Drive trash, where the folder's owner can restore them for 30 days. " +
-                'Collaborators will no longer see them.\n\n' +
-                'Edits on this computer that were never published cannot be recovered.';
+        if (doc.driveFileId) {
+            return askConfirm(
+                'Delete this page from the workspace and move its Drive file to trash?',
+                '"' + doc.title + '" disappears for teammates on their next refresh. The file owner can restore it from the Drive trash for 30 days.',
+                'Delete and trash', true);
         }
-        return 'Delete ' + what + '?\n\nIt has never been published, so it cannot be recovered.';
+        return askConfirm('Delete this draft?', '"' + doc.title + '" only exists on this PC, so it cannot be recovered.', 'Delete draft', true);
     }
 
-    async function deleteDoc(id) {
-        var node = findTreeNode(tree, id);
-        if (!node) return;
-        var ok = await showConfirmModal('Delete', deleteWarning(node), 'Delete', true);
-        if (!ok) return;
+    // deleteDocument deletes a page or folder after confirmation.
+    async function deleteDocument(doc) {
+        if (!(await confirmDelete(doc))) return;
         try {
-            await window.HexAPI.call('DeleteDocument', id);
-            if (currentDocId && (currentDocId === id || findTreeNode(node.children, currentDocId))) {
+            await window.HexAPI.call('DeleteDocument', doc.id);
+            if (currentDocId === doc.id || (currentDocId && isDescendant(currentDocId, doc.id))) {
                 closeCurrentEditor();
             }
             await loadTree();
             updateEmptyState();
             showToast('Deleted', 'info');
         } catch (e) {
-            console.error('deleteDoc error:', e);
-            showToast("Couldn't delete: " + (e.message || e), 'error', 8000);
+            console.error('deleteDocument error:', e);
+            showError('delete', e);
         }
+    }
+
+    // isDescendant reports whether id sits somewhere below ancestorId.
+    function isDescendant(id, ancestorId) {
+        var d = findDoc(id);
+        while (d && d.parentId) {
+            if (d.parentId === ancestorId) return true;
+            d = findDoc(d.parentId);
+        }
+        return false;
     }
 
     async function deleteCurrentDoc() {
         if (!currentDocId) return;
-        await deleteDoc(currentDocId);
+        await deleteDocument(findDoc(currentDocId) || { id: currentDocId, title: '' });
     }
 
     function onEditorChange() {
         if (!currentDocId || isApplyingExternalUpdate) return;
         window.__hexnoteHasUnsaved = true;
-        setSaveStatus('Unsaved');
-        var publishBtn = document.getElementById('btn-publish');
-        if (publishBtn && publishBtn.style.display === 'none') {
-            publishBtn.style.display = '';
-            publishBtn.textContent = 'Publish Changes';
-        }
+        setSaveStatus('unsaved');
         clearTimeout(saveTimeout);
         // Pause auto-save while an external/Drive update banner is awaiting user choice
         if (!pendingExternalUpdate) {
@@ -1887,48 +3173,136 @@
     function onTitleChange() {
         if (!currentDocId || isApplyingExternalUpdate) return;
         window.__hexnoteHasUnsaved = true;
-        setSaveStatus('Unsaved');
+        setSaveStatus('unsaved');
         clearTimeout(saveTimeout);
         if (!pendingExternalUpdate) {
             saveTimeout = setTimeout(saveNow, autoSaveDelay);
         }
     }
 
+    // loadEditorContent shows a page's markdown with a fresh undo history.
+    // Without the reset, Ctrl+Z right after opening a page undid the load
+    // itself (emptying the page, which autosave then stored) and could replay
+    // edits from the previously open page.
+    function loadEditorContent(markdown) {
+        editor.commands.setContent(markdown || '', { emitUpdate: false });
+        var st = editor.state;
+        editor.view.updateState(st.constructor.create({ schema: st.schema, doc: st.doc, plugins: st.plugins }));
+        // A new state puts the cursor at the start of the page. When the page starts
+        // with a gallery that is inside its image list, which opens the list. Select
+        // the gallery instead, the same state its Done button leaves.
+        var gallery = HexGallery.selectionTarget(editor);
+        if (gallery) editor.commands.setNodeSelection(gallery());
+        refreshToolbar(); // updateState fires no transaction, so the toolbar would not notice
+    }
+
+    // editorMarkdown returns the editor content as markdown with a single
+    // trailing newline, the conventional ending for a text file on Drive.
+    function editorMarkdown() {
+        var md = editor.storage.markdown.getMarkdown();
+        if (md && md.charAt(md.length - 1) !== '\n') md += '\n';
+        return md;
+    }
+
+    // markClean records the editor's current state as saved.
+    function markClean(title) {
+        lastKnownContent = editorMarkdown();
+        lastKnownTitle = title;
+        window.__hexnoteHasUnsaved = false;
+    }
+
     async function saveNow() {
         if (!currentDocId || !editor) return;
         clearTimeout(saveTimeout);
         var title = document.getElementById('doc-title').value.trim() || 'Untitled';
-        var content = editor.storage.markdown.getMarkdown();
-        if (content.trim() === lastKnownContent.trim() && title === lastKnownTitle) {
+        var content = editorMarkdown();
+        // Skip the save only if neither the body nor the title changed since
+        // the last load/save. This keeps auto-save from re-dirtying a document
+        // that was just updated by sync, without dropping title-only edits.
+        if (content === lastKnownContent && title === lastKnownTitle) {
             window.__hexnoteHasUnsaved = false;
-            setSaveStatus('Saved');
+            setSaveStatus('saved');
             return;
         }
-        setSaveStatus('Saving...');
+        setSaveStatus('saving');
         try {
-            var doc = await window.HexAPI.call('UpdateDocument', currentDocId, title, content);
+            var savedId = currentDocId;
+            var doc = await window.HexAPI.call('UpdateDocument', savedId, title, content);
+            if (savedId !== currentDocId) { await loadTree(); return; }
             lastKnownContent = content;
             lastKnownTitle = title;
-            window.__hexnoteHasUnsaved = false;
-            setSaveStatus('Saved');
-            updatePublishButtonForDoc(doc);
+            if (doc) currentDocMeta = docMeta(doc);
+            // The user may have kept typing while the save was in flight.
+            var titleNow = document.getElementById('doc-title').value.trim() || 'Untitled';
+            if (editorMarkdown() === content && titleNow === title) {
+                window.__hexnoteHasUnsaved = false;
+                setSaveStatus('saved');
+            } else {
+                setSaveStatus('unsaved');
+                clearTimeout(saveTimeout);
+                saveTimeout = setTimeout(saveNow, autoSaveDelay);
+            }
             await loadTree();
-        } catch (e) {
-            console.error('save error:', e);
-            setSaveStatus('Error');
-        }
+        } catch (e) { console.error('save error:', errorMessage(e)); setSaveStatus('error'); }
     }
 
-    function setSaveStatus(text) {
+    function setSaveStatus(state) {
+        saveState = state;
+        renderDocStatus();
+    }
+
+    // setDocMeta records the open page's publish state and redraws the header.
+    function setDocMeta(doc) {
+        currentDocMeta = doc ? docMeta(doc) : null;
+        renderDocStatus();
+    }
+
+    function docMeta(doc) {
+        return { status: doc.status, driveFileId: doc.driveFileId || '', driveModifiedAt: doc.driveModifiedAt || '' };
+    }
+
+    // renderDocStatus draws the one status line that says where the open page
+    // lives, and shows the Publish button when there is something to publish.
+    //   Saved on this PC · not published   (draft, never published)
+    //   Published · edits not published    (published before, local changes since)
+    //   Published · up to date             (Drive has exactly this)
+    //   Saving… / Unsaved changes / Couldn't save
+    function renderDocStatus() {
         var el = document.getElementById('save-status');
-        if (!el) return;
+        var btn = document.getElementById('btn-publish');
+        if (!el || !btn) return;
+        var meta = currentDocMeta || { status: 'draft', driveFileId: '' };
+        var onDrive = !!meta.driveFileId;
+        var pendingEdits = saveState === 'unsaved' || saveState === 'saving';
+        var needsPublish = meta.status === 'draft' || pendingEdits;
+        var text, cls, tip;
+
+        if (saveState === 'saving') {
+            text = 'Saving…'; cls = 'saving'; tip = 'Saving on this PC';
+        } else if (saveState === 'unsaved') {
+            text = 'Unsaved changes'; cls = 'unsaved'; tip = 'Saved on this PC automatically in a moment (Ctrl+S saves now)';
+        } else if (saveState === 'error') {
+            text = 'Couldn’t save'; cls = 'error'; tip = 'Saving on this PC failed. Your text is still in the editor; press Ctrl+S to try again.';
+        } else if (!onDrive) {
+            text = 'Saved on this PC · not published'; cls = 'draft';
+            tip = 'Only you can see this page. Publish puts it on Google Drive for your team.';
+        } else if (meta.status === 'draft') {
+            text = 'Published · edits not published'; cls = 'modified';
+            tip = 'Teammates see the last published version. Publish Changes sends your edits to Google Drive.';
+        } else {
+            text = 'Published · up to date'; cls = 'published';
+            tip = 'Google Drive has this version. Teammates see it when they refresh.';
+        }
         el.textContent = text;
-        var cls = 'save-status';
-        if (text === 'Saved') cls += ' saved';
-        else if (text === 'Error') cls += ' error';
-        else if (text === 'Saving...') cls += ' saving';
-        else if (text === 'Unsaved') cls += ' unsaved';
-        el.className = cls;
+        el.title = tip;
+        el.className = 'save-status ' + cls;
+
+        btn.style.display = needsPublish ? '' : 'none';
+        if (!btn.disabled) btn.textContent = onDrive ? 'Publish Changes' : 'Publish';
+        btn.title = onDrive ? 'Send your edits to Google Drive (Ctrl+Shift+P)' : 'Put this page on Google Drive for your team (Ctrl+Shift+P)';
+
+        // One-time hint explaining drafts, shown on unpublished pages until dismissed.
+        document.getElementById('draft-hint').classList.toggle('hidden', draftHintDismissed || onDrive || !currentDocId);
     }
 
     async function doSearch() {
@@ -1956,27 +3330,38 @@
     }
 
     var contextTarget = null;
-    function showContextMenu(e, doc) {
+    function showContextMenu(e, doc, fromKeyboard) {
         contextTarget = doc;
         var menu = document.getElementById('context-menu');
+        menuReturnFocus = fromKeyboard ? document.activeElement : null;
         menu.style.top = e.clientY + 'px';
         menu.style.left = e.clientX + 'px';
         menu.classList.remove('hidden');
 
         var isRoot = !doc;
+        var isFolder = !!(doc && doc.isFolder);
         menu.querySelector('[data-action="new-page"]').style.display = '';
         menu.querySelector('[data-action="new-folder"]').style.display = '';
         menu.querySelector('[data-action="rename"]').style.display = isRoot ? 'none' : '';
+        menu.querySelector('[data-action="move"]').style.display = isRoot ? 'none' : '';
+        // Publish: drafts only (a renamed folder is a draft until its name reaches Drive)
+        var publishItem = menu.querySelector('[data-action="publish"]');
+        var canPublish = !isRoot && doc.status === 'draft';
+        publishItem.style.display = canPublish ? '' : 'none';
+        publishItem.textContent = (isFolder && doc.driveFileId) ? 'Publish rename' : (doc && doc.driveFileId ? 'Publish changes' : 'Publish');
+        keepMenuOnScreen(menu);
+        if (fromKeyboard) focusMenu(menu);
         menu.querySelector('[data-action="delete"]').style.display = isRoot ? 'none' : '';
         menu.querySelector('hr').style.display = isRoot ? 'none' : '';
     }
 
     async function onContextAction(e) {
-        var action = e.target.dataset.action;
+        var action = e.target.closest('button').dataset.action;
         document.getElementById('context-menu').classList.add('hidden');
         var target = contextTarget;
         contextTarget = null;
-
+        restoreMenuFocus();
+        // Determine where to create: inside a folder, as sibling of a file, or at root
         var newParentId = '';
         if (target) {
             newParentId = target.isFolder ? target.id : (target.parentId || '');
@@ -1986,27 +3371,72 @@
             case 'new-folder': await createDocument(newParentId, true); break;
             case 'rename':
                 if (!target) break;
-                var newTitle = await showInputModal('Rename', target.title, 'Title');
-                if (newTitle && newTitle.trim()) {
-                    await window.HexAPI.call('UpdateDocument', target.id, newTitle.trim(), target.content || '');
-                    if (currentDocId === target.id) {
-                        isApplyingExternalUpdate = true;
-                        document.getElementById('doc-title').value = newTitle.trim();
-                        lastKnownTitle = newTitle.trim();
-                        isApplyingExternalUpdate = false;
-                    }
-                    await loadTree();
-                }
+                // Title only: RenameDocument never touches the body, and a
+                // published folder's new name goes to Drive right away.
+                startInlineRename(target.id);
+                break;
+            case 'publish':
+                if (!target) break;
+                await publishDocument(target.id);
+                break;
+            case 'move':
+                if (!target) break;
+                openMovePicker(target);
                 break;
             case 'delete':
                 if (!target) break;
-                await deleteDoc(target.id);
+                await deleteDocument(target);
                 break;
         }
     }
 
     // === Global Event Binding ===
+    // Dialog focus: when a modal opens, focus moves into it (and Tab stays
+    // inside); when it closes, focus returns to where it was. Watching the
+    // class attribute covers every place that shows or hides a modal.
+    function bindModalFocus() {
+        var returnTo = {};
+        document.querySelectorAll('.modal-overlay').forEach(function (m) {
+            if (m.id === 'confirm-sheet') return; // manages its own focus
+            new MutationObserver(function () {
+                var open = !m.classList.contains('hidden');
+                if (open && !returnTo[m.id]) {
+                    returnTo[m.id] = document.activeElement || document.body;
+                    setTimeout(function () {
+                        if (m.contains(document.activeElement)) return; // the opener already focused something
+                        var f = focusables(m);
+                        var target = f.filter(function (el) { return !el.closest('.modal-header'); })[0] || f[0];
+                        if (target) target.focus();
+                    }, 0);
+                } else if (!open && returnTo[m.id]) {
+                    var el = returnTo[m.id];
+                    delete returnTo[m.id];
+                    if (el && document.body.contains(el) && el.focus) el.focus();
+                }
+            }).observe(m, { attributes: true, attributeFilter: ['class'] });
+        });
+        document.addEventListener('keydown', function (e) {
+            if (e.key !== 'Tab') return;
+            var open = Array.prototype.slice.call(document.querySelectorAll('.modal-overlay:not(.hidden)'));
+            var top = open.filter(function (m) { return m.id === 'confirm-sheet'; })[0] || open[open.length - 1];
+            if (!top) return;
+            var f = focusables(top);
+            if (!f.length) return;
+            var first = f[0], last = f[f.length - 1];
+            if (!top.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+            else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+            else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+        });
+    }
+
+    function focusables(root) {
+        return Array.prototype.slice.call(root.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'))
+            .filter(function (el) { return !el.disabled && el.offsetParent !== null; });
+    }
+
     function bindGlobalEvents() {
+        bindSheetEvents();
+        bindModalFocus();
         bindCredentialsEvents();
         bindSigninEvents();
         bindPathChoiceEvents();
@@ -2030,9 +3460,14 @@
         });
     }
 
+    // escapeHtml makes text safe for element content and for quoted
+    // attribute values (it escapes both kinds of quote).
     function escapeHtml(str) {
-        var d = document.createElement('div');
-        d.textContent = str == null ? '' : String(str);
-        return d.innerHTML;
+        return String(str == null ? '' : str)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
     }
 })();

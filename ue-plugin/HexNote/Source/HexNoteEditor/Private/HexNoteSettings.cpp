@@ -9,6 +9,8 @@
 
 #include "HexNoteEditorModule.h"
 
+DEFINE_LOG_CATEGORY_STATIC(LogHexNoteSettings, Log, All);
+
 UHexNoteSettings::UHexNoteSettings()
 {
 	CategoryName = TEXT("Plugins");
@@ -19,15 +21,42 @@ FString UHexNoteSettings::ResolveHexNoteExecutablePath() const
 {
 	TArray<FString> Candidates;
 
-	// 1. User-configured path
-	if (!HexNoteExecutablePath.FilePath.IsEmpty())
+	// 1. User-configured path. When set, it is authoritative: if it can't be
+	// found we fail loudly rather than fall through to some other hexnote.exe,
+	// because an older build ignores --headless, never writes server.json, and
+	// the panel just times out with no hint of which exe actually ran.
+	const FString Configured = HexNoteExecutablePath.FilePath.TrimStartAndEnd().TrimQuotes();
+	if (!Configured.IsEmpty())
 	{
-		FString Configured = HexNoteExecutablePath.FilePath;
+		TArray<FString> ConfiguredCandidates;
 		if (FPaths::IsRelative(Configured))
 		{
-			Configured = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir(), Configured);
+			// The Project Settings file picker stores paths relative to the engine
+			// binaries dir (DesktopPlatform's OpenFileDialog runs ConvertToRelativePath,
+			// i.e. relative to FPlatformProcess::BaseDir()), which is what the
+			// single-argument ConvertRelativePathToFull resolves against. A hand-typed
+			// relative path more likely means the project dir, so try that second.
+			ConfiguredCandidates.Add(FPaths::ConvertRelativePathToFull(Configured));
+			ConfiguredCandidates.Add(FPaths::ConvertRelativePathToFull(FPaths::ProjectDir(), Configured));
 		}
-		Candidates.Add(Configured);
+		else
+		{
+			ConfiguredCandidates.Add(Configured);
+		}
+
+		for (FString Candidate : ConfiguredCandidates)
+		{
+			FPaths::NormalizeFilename(Candidate);
+			if (FPaths::FileExists(Candidate))
+			{
+				return Candidate;
+			}
+		}
+
+		UE_LOG(LogHexNoteSettings, Warning,
+			TEXT("HexNote Executable Path '%s' was not found (tried: %s). Not falling back to auto-detection."),
+			*Configured, *FString::Join(ConfiguredCandidates, TEXT(", ")));
+		return FString();
 	}
 
 	// 2. Beside plugin (Binaries/Win64/hexnote.exe or plugin root)
@@ -38,17 +67,14 @@ FString UHexNoteSettings::ResolveHexNoteExecutablePath() const
 		Candidates.Add(FPaths::Combine(PluginDir, TEXT("hexnote.exe")));
 	}
 
-	// 3. Project-local / developer build default
-	Candidates.Add(TEXT("D:/Drivefluence/build/bin/hexnote.exe"));
-
-	// 4. %LOCALAPPDATA%\HexNote\hexnote.exe
+	// 3. %LOCALAPPDATA%\HexNote\hexnote.exe
 	const FString LocalAppData = FPlatformMisc::GetEnvironmentVariable(TEXT("LOCALAPPDATA"));
 	if (!LocalAppData.IsEmpty())
 	{
 		Candidates.Add(FPaths::Combine(LocalAppData, TEXT("HexNote"), TEXT("hexnote.exe")));
 	}
 
-	// 5. Search PATH entries
+	// 4. Search PATH entries
 	const FString PathEnv = FPlatformMisc::GetEnvironmentVariable(TEXT("PATH"));
 	if (!PathEnv.IsEmpty())
 	{

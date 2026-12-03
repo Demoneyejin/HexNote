@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -270,8 +271,8 @@ func TestSettingsRoundTrip(t *testing.T) {
 	if s.Theme != "system" {
 		t.Errorf("default Theme = %q, want %q", s.Theme, "system")
 	}
-	if s.SyncIntervalSecs != 60 {
-		t.Errorf("default SyncIntervalSecs = %d, want 60", s.SyncIntervalSecs)
+	if s.SyncIntervalSecs != 120 {
+		t.Errorf("default SyncIntervalSecs = %d, want 120", s.SyncIntervalSecs)
 	}
 	if s.AutoSaveDelaySecs != 2 {
 		t.Errorf("default AutoSaveDelaySecs = %d, want 2", s.AutoSaveDelaySecs)
@@ -471,5 +472,105 @@ func TestDraftStatusPersistsAcrossDatabaseRestart(t *testing.T) {
 	}
 	if reloaded.Content != "Unpublished local edit" {
 		t.Errorf("Content = %q, want %q", reloaded.Content, "Unpublished local edit")
+	}
+}
+
+// Before auto-refresh existed the Settings modal stored syncIntervalSecs=0
+// on every save. That legacy 0 must not disable the new auto-refresh.
+func TestLegacySyncIntervalIgnored(t *testing.T) {
+	db := newTestDB(t)
+	db.db.Exec("INSERT INTO settings (key, value) VALUES ('syncIntervalSecs', '0')")
+
+	s, _ := db.GetSettings()
+	if s.SyncIntervalSecs != 120 {
+		t.Errorf("legacy 0 should fall back to the default 120, got %d", s.SyncIntervalSecs)
+	}
+
+	s.SyncIntervalSecs = 0 // a real choice made in the new Settings field
+	if err := db.UpdateSettings(s); err != nil {
+		t.Fatal(err)
+	}
+	s, _ = db.GetSettings()
+	if s.SyncIntervalSecs != 0 {
+		t.Errorf("explicit 0 should be kept, got %d", s.SyncIntervalSecs)
+	}
+}
+
+func TestPlaceDocumentAndIsDescendant(t *testing.T) {
+	db := newTestDB(t)
+	f, _ := db.CreateDocument("F", "", "ws-1", true)
+	a, _ := db.CreateDocument("A", f.ID, "ws-1", false)
+	b, _ := db.CreateDocument("B", f.ID, "ws-1", false)
+	c, _ := db.CreateDocument("C", "", "ws-1", false)
+	other, _ := db.CreateDocument("Other ws", f.ID, "ws-2", false)
+
+	if err := db.PlaceDocument(c.ID, f.ID, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	tree, _ := db.GetDocumentTree("ws-1")
+	var got []string
+	for _, n := range tree[0].Children {
+		got = append(got, n.Document.Title)
+	}
+	if strings.Join(got, ",") != "A,C,B" {
+		t.Errorf("children = %v, want A,C,B", got)
+	}
+	if d, _ := db.GetDocument(other.ID); d.SortOrder != 0 {
+		t.Errorf("other workspace's sort order touched: %d", d.SortOrder)
+	}
+	if !db.IsDescendant(a.ID, f.ID) || !db.IsDescendant(f.ID, f.ID) || db.IsDescendant(f.ID, a.ID) {
+		t.Error("IsDescendant wrong")
+	}
+}
+
+// A build without the UE integration (older main) shares hexnote.db but does
+// not maintain document_ue_refs: it can add ue:// links that are never indexed
+// and delete pages whose rows stay behind. Reopening must rebuild the index
+// even though it is not empty.
+func TestUERefsIndexRebuiltOnOpenWhenStale(t *testing.T) {
+	dir := t.TempDir()
+	db, err := NewDatabase(dir)
+	if err != nil {
+		t.Fatalf("NewDatabase: %v", err)
+	}
+	ws, err := db.CreateWorkspace("WS", "root")
+	if err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	indexed, _ := db.CreateDocument("Indexed", "", ws.ID, false)
+	if _, err := db.UpdateDocument(indexed.ID, "Indexed", "[Foo](ue://asset/Game/Foo.Foo)"); err != nil {
+		t.Fatalf("UpdateDocument: %v", err)
+	}
+	gone, _ := db.CreateDocument("Gone", "", ws.ID, false)
+	if _, err := db.UpdateDocument(gone.ID, "Gone", "[Old](ue://asset/Game/Old.Old)"); err != nil {
+		t.Fatalf("UpdateDocument: %v", err)
+	}
+	// What an old build does: write a link without indexing it, and delete a
+	// page without removing its index rows.
+	missed, _ := db.CreateDocument("Missed", "", ws.ID, false)
+	if _, err := db.db.Exec("UPDATE documents SET content = ? WHERE id = ?", "[Baz](ue://asset/Game/Baz.Baz)", missed.ID); err != nil {
+		t.Fatalf("raw update: %v", err)
+	}
+	if _, err := db.db.Exec("DELETE FROM documents WHERE id = ?", gone.ID); err != nil {
+		t.Fatalf("raw delete: %v", err)
+	}
+	if bl, _ := db.GetBacklinks(ws.ID, "/Game/Baz.Baz", ""); len(bl) != 0 {
+		t.Fatalf("precondition: Baz should not be indexed yet, got %v", bl)
+	}
+	db.Close()
+
+	db, err = NewDatabase(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer db.Close()
+	if bl, err := db.GetBacklinks(ws.ID, "/Game/Baz.Baz", ""); err != nil || len(bl) != 1 || bl[0].DocumentID != missed.ID {
+		t.Errorf("Baz backlinks after reopen = %+v err=%v, want the Missed page", bl, err)
+	}
+	if bl, _ := db.GetBacklinks(ws.ID, "/Game/Foo.Foo", ""); len(bl) != 1 {
+		t.Errorf("Foo backlinks after reopen = %+v, want 1", bl)
+	}
+	if bl, _ := db.GetBacklinks(ws.ID, "/Game/Old.Old", ""); len(bl) != 0 {
+		t.Errorf("Old backlinks after reopen = %+v, want none (page deleted)", bl)
 	}
 }

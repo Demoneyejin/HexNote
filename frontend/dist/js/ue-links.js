@@ -51,10 +51,14 @@
         }
     }
 
+    // Also escapes quotes: the popover puts hrefs inside attribute values.
     function escapeHtml(str) {
-        var d = document.createElement('div');
-        d.textContent = str == null ? '' : String(str);
-        return d.innerHTML;
+        return String(str == null ? '' : str)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
     }
 
     // === UE URI Parsing Helpers ===
@@ -933,6 +937,12 @@
             if (converted) {
                 url = converted.uri;
                 if (!label && !editingExistingLink) label = converted.label;
+            } else {
+                url = normalizeLinkUrl(url);
+                if (!url) {
+                    notify('Enter a web address such as https://example.com, or a ue:// or hexnote:// link', 'warning');
+                    return;
+                }
             }
             if (editingExistingLink) {
                 if (label) {
@@ -972,6 +982,18 @@
         });
 
         return linkDialogEl;
+    }
+
+    // normalizeLinkUrl accepts HexNote's smart links (ue://, hexnote://) and
+    // web or mail links; a bare domain gets https://. Anything else
+    // (javascript:, data:, file:...) returns ''.
+    function normalizeLinkUrl(raw) {
+        var url = (raw || '').trim();
+        if (!url) return '';
+        if (/^(ue|hexnote):\/\/\S+$/i.test(url)) return url;
+        if (/^mailto:\S+$/i.test(url)) return url;
+        if (!/^[a-z][a-z0-9+.-]*:/i.test(url)) url = 'https://' + url.replace(/^\/+/, '');
+        return /^https?:\/\/[^\s]+$/i.test(url) ? url : '';
     }
 
     function openInsertLinkDialog() {
@@ -1119,7 +1141,16 @@
                     var anchor = target && target.closest ? target.closest('a[href]') : null;
                     if (anchor && view.dom.contains(anchor)) {
                         var href = anchor.getAttribute('href') || '';
-                        if (href.indexOf('ue://') === 0 || href.indexOf('hexnote://') === 0 || /^(https?:\/\/|mailto:)/i.test(href)) {
+                        // Smart links (ue://, hexnote://) navigate on a plain click.
+                        // In the desktop app, web links open with Ctrl/Cmd+click so
+                        // a plain click can place the cursor and edit the link text.
+                        // Inside the Unreal editor pane a plain click opens them
+                        // too (HexNoteUE's behavior there), since the pane is used
+                        // mostly for reading notes next to the level.
+                        var isSmart = href.indexOf('ue://') === 0 || href.indexOf('hexnote://') === 0;
+                        var isWeb = /^(https?:\/\/|mailto:)/i.test(href);
+                        var embeddedUE = !!(window.HexAPI && window.HexAPI.isEmbeddedUE && window.HexAPI.isEmbeddedUE());
+                        if (isSmart || (isWeb && (embeddedUE || event.ctrlKey || event.metaKey))) {
                             event.preventDefault();
                             hidePopover();
                             handleLinkNavigation(href);

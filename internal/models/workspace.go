@@ -16,7 +16,7 @@ type Settings struct {
 
 func DefaultSettings() Settings {
 	return Settings{
-		SyncIntervalSecs:  60,
+		SyncIntervalSecs:  120,
 		Theme:             "system",
 		AutoSaveDelaySecs: 2,
 	}
@@ -31,6 +31,10 @@ type Workspace struct {
 	LastSyncedAt   *time.Time `json:"lastSyncedAt,omitempty"`
 	CreatedAt      time.Time  `json:"createdAt"`
 	IsActive       bool       `json:"isActive"`
+	// Access is the signed-in user's role on the Drive folder ("owner",
+	// "writer", "reader"), or "" when not known yet. It comes from the
+	// cached member list, filled whenever members are loaded.
+	Access string `json:"access,omitempty"`
 }
 
 // WorkspaceMember represents a collaborator with Drive permissions
@@ -55,6 +59,18 @@ type AuthStatus struct {
 	HasCredentials bool   `json:"hasCredentials"`
 	IsSignedIn     bool   `json:"isSignedIn"`
 	UserEmail      string `json:"userEmail,omitempty"`
+	// SessionExpired is set when Google rejected the saved sign-in (revoked
+	// or expired refresh token); the token has been cleared.
+	SessionExpired bool `json:"sessionExpired,omitempty"`
+	// Offline is set when the sign-in could not be checked because Google
+	// was unreachable; the user stays signed in.
+	Offline bool `json:"offline,omitempty"`
+	// Mode is "builtin" (HexNote's own sign-in), "own-key" (an OAuth client
+	// the user pasted) or "" (none yet). Both ask for the full drive scope.
+	Mode string `json:"mode,omitempty"`
+	// BundledAvailable is set when this build carries HexNote's own OAuth
+	// client, so signing in needs no Cloud project.
+	BundledAvailable bool `json:"bundledAvailable,omitempty"`
 }
 
 // SyncStatus represents the current sync state
@@ -62,14 +78,6 @@ type SyncStatus struct {
 	State      string     `json:"state"` // "idle", "syncing", "error"
 	Message    string     `json:"message"`
 	LastSynced *time.Time `json:"lastSynced,omitempty"`
-}
-
-// FileMetadata holds Drive file metadata used for pre-publish conflict detection.
-type FileMetadata struct {
-	ID                string    `json:"id"`
-	Name              string    `json:"name"`
-	ModifiedTime      time.Time `json:"modifiedTime"`
-	LastModifyingUser string    `json:"lastModifyingUser,omitempty"`
 }
 
 // SyncResult describes changes applied during SyncWorkspace.

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +20,11 @@ type DriveSyncClient interface {
 	ListFiles(folderID string) ([]*googledrive.File, error)
 	DownloadFile(fileID string) (string, error)
 	DownloadBinaryData(fileID string) ([]byte, error)
+	// GetFileInfo verifies the workspace folder is still readable before
+	// missing files are treated as remote deletions.
+	GetFileInfo(fileID string) (*FileInfo, error)
+	// TrashFile retries Drive trash calls recorded as tombstones.
+	TrashFile(fileID string) error
 }
 
 // SyncManager handles pulling published content from Google Drive.
@@ -37,8 +41,8 @@ type SyncManager struct {
 	mu sync.Mutex
 }
 
-// imagePathRe matches image references like /images/{uuid}/ in markdown content.
-var imagePathRe = regexp.MustCompile(`(/images/)[a-f0-9][-a-f0-9]*/`)
+// ParseTime parses a Google Drive timestamp.
+func ParseTime(s string) (time.Time, error) { return parseDriveTime(s) }
 
 // parseDriveTime parses a Google Drive timestamp which may or may not have
 // fractional seconds. Go's time.RFC3339 rejects fractional seconds and
@@ -72,13 +76,16 @@ func (sm *SyncManager) GetStatus() models.SyncStatus {
 	return sm.status
 }
 
-// SyncWorkspace pulls published content from Drive into the local DB and prunes
-// documents that were deleted remotely on Drive.
+// SyncWorkspace retries pending Drive trash operations, pulls published content
+// from Drive into the local DB, and prunes documents that were deleted remotely
+// on Drive (keeping anything with unpublished local work as a detached draft).
 func (sm *SyncManager) SyncWorkspace(workspace *models.Workspace) (*models.SyncResult, error) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
 	sm.setStatus(models.SyncStatus{State: "syncing", Message: "Refreshing..."})
+
+	sm.retryPendingTrash(workspace)
 
 	res, err := sm.pullFromDrive(workspace)
 	if err != nil {
@@ -103,8 +110,17 @@ func (sm *SyncManager) CheckRemoteUpdates(workspace *models.Workspace) (*models.
 	localByDriveID := make(map[string]*models.Document)
 	flattenTree(tree, localByDriveID)
 
+	// Pages deleted on this PC whose Drive trash is still pending are not
+	// "new from a teammate" (pullFolder skips them the same way).
+	skip := make(map[string]bool)
+	if tombstones, err := sm.db.GetDeletedDriveFiles(workspace.ID); err == nil {
+		for _, id := range tombstones {
+			skip[id] = true
+		}
+	}
+
 	titles := make([]string, 0)
-	if err := sm.checkFolderUpdates(workspace.DriveFolderID, localByDriveID, &titles); err != nil {
+	if err := sm.checkFolderUpdates(workspace.DriveFolderID, localByDriveID, skip, &titles); err != nil {
 		return nil, err
 	}
 
@@ -121,13 +137,16 @@ func (sm *SyncManager) CheckRemoteUpdates(workspace *models.Workspace) (*models.
 	}, nil
 }
 
-func (sm *SyncManager) checkFolderUpdates(driveFolderID string, localByDriveID map[string]*models.Document, titles *[]string) error {
+func (sm *SyncManager) checkFolderUpdates(driveFolderID string, localByDriveID map[string]*models.Document, skip map[string]bool, titles *[]string) error {
 	files, err := sm.client.ListFiles(driveFolderID)
 	if err != nil {
 		return err
 	}
 
 	for _, f := range files {
+		if skip[f.Id] {
+			continue
+		}
 		isFolder := f.MimeType == "application/vnd.google-apps.folder"
 		isMd := strings.HasSuffix(strings.ToLower(f.Name), ".md")
 
@@ -137,7 +156,7 @@ func (sm *SyncManager) checkFolderUpdates(driveFolderID string, localByDriveID m
 				*titles = append(*titles, strings.TrimSuffix(f.Name, ".md"))
 			}
 			if isFolder {
-				if err := sm.checkFolderUpdates(f.Id, localByDriveID, titles); err != nil {
+				if err := sm.checkFolderUpdates(f.Id, localByDriveID, skip, titles); err != nil {
 					return err
 				}
 			}
@@ -147,14 +166,14 @@ func (sm *SyncManager) checkFolderUpdates(driveFolderID string, localByDriveID m
 		if isMd && f.ModifiedTime != "" {
 			remoteTime, parseErr := parseDriveTime(f.ModifiedTime)
 			if parseErr == nil {
-				if localDoc.DriveModifiedAt == nil || remoteTime.Truncate(time.Millisecond).After(localDoc.DriveModifiedAt.Truncate(time.Millisecond)) {
+				if localDoc.DriveModifiedAt == nil || RemoteIsNewer(remoteTime, *localDoc.DriveModifiedAt) {
 					*titles = append(*titles, strings.TrimSuffix(f.Name, ".md"))
 				}
 			}
 		}
 
 		if isFolder {
-			if err := sm.checkFolderUpdates(f.Id, localByDriveID, titles); err != nil {
+			if err := sm.checkFolderUpdates(f.Id, localByDriveID, skip, titles); err != nil {
 				return err
 			}
 		}
@@ -164,6 +183,33 @@ func (sm *SyncManager) checkFolderUpdates(driveFolderID string, localByDriveID m
 	return nil
 }
 
+// retryPendingTrash trashes Drive files of pages that were deleted while the
+// trash call could not be made (offline, signed out). A file that no longer
+// exists counts as done. Other failures keep the tombstone for next time.
+func (sm *SyncManager) retryPendingTrash(workspace *models.Workspace) {
+	ids, err := sm.db.GetDeletedDriveFiles(workspace.ID)
+	if err != nil {
+		return
+	}
+	for _, id := range ids {
+		err := sm.client.TrashFile(id)
+		if err == nil || IsNotFound(err) {
+			sm.db.RemoveDeletedDriveFile(workspace.ID, id)
+		}
+	}
+}
+
+// pullRun holds the state of one pull pass.
+type pullRun struct {
+	workspace *models.Workspace
+	// local maps Drive file IDs to local documents; entries are removed as
+	// the corresponding Drive files are seen, so what remains was not found.
+	local map[string]*models.Document
+	// skip holds Drive IDs of pages the user deleted locally (tombstones).
+	skip   map[string]bool
+	result *models.SyncResult
+}
+
 // pullFromDrive downloads published files from Drive into local DB (recursive),
 // then prunes local records whose Drive counterparts no longer exist.
 func (sm *SyncManager) pullFromDrive(workspace *models.Workspace) (*models.SyncResult, error) {
@@ -171,87 +217,154 @@ func (sm *SyncManager) pullFromDrive(workspace *models.Workspace) (*models.SyncR
 	if err != nil {
 		return nil, err
 	}
-	localByDriveID := make(map[string]*models.Document)
-	flattenTree(tree, localByDriveID)
-
-	res := &models.SyncResult{
-		UpdatedIDs:  make([]string, 0),
-		DeletedIDs:  make([]string, 0),
-		DetachedIDs: make([]string, 0),
+	run := &pullRun{
+		workspace: workspace,
+		local:     make(map[string]*models.Document),
+		skip:      make(map[string]bool),
+		result: &models.SyncResult{
+			UpdatedIDs:  make([]string, 0),
+			DeletedIDs:  make([]string, 0),
+			DetachedIDs: make([]string, 0),
+		},
+	}
+	flattenTree(tree, run.local)
+	tombstones, err := sm.db.GetDeletedDriveFiles(workspace.ID)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range tombstones {
+		run.skip[id] = true
 	}
 
-	if err := sm.pullFolder(workspace, workspace.DriveFolderID, "", localByDriveID, &res.UpdatedIDs); err != nil {
+	if err := sm.pullFolder(run, workspace.DriveFolderID, ""); err != nil {
 		return nil, err
 	}
 
-	// Prune remaining items in localByDriveID (files/folders removed from Drive).
-	// Process non-folders first, then folders, so folder draft-descendant checks are accurate.
-	var leftoverFiles []*models.Document
-	var leftoverFolders []*models.Document
-	for _, doc := range localByDriveID {
-		if doc.IsFolder {
-			leftoverFolders = append(leftoverFolders, doc)
-		} else {
-			leftoverFiles = append(leftoverFiles, doc)
-		}
+	// An empty listing does not prove anything was deleted: Drive also
+	// returns nothing for a folder this sign-in cannot see (access removed,
+	// a different Google account, a folder in the trash). Only when the
+	// workspace folder itself is readable and not trashed do missing files
+	// mean a teammate deleted them.
+	root, err := sm.client.GetFileInfo(workspace.DriveFolderID)
+	if err != nil {
+		return nil, fmt.Errorf("check the workspace folder: %w", err)
+	}
+	if root.Trashed {
+		return nil, fmt.Errorf("ERR_NOTFOUND: the workspace folder %q is in the Google Drive trash", root.Name)
 	}
 
-	for _, doc := range leftoverFiles {
-		current, err := sm.db.GetDocument(doc.ID)
-		if err != nil || current == nil {
-			continue
-		}
-		if current.Status == "published" {
-			if err := sm.db.DeleteDocument(current.ID); err == nil {
-				res.DeletedIDs = append(res.DeletedIDs, current.ID)
-			}
-		} else {
-			// Preserve local draft edits by clearing drive_file_id
-			if err := sm.db.ClearDriveFileID(current.ID); err == nil {
-				res.DetachedIDs = append(res.DetachedIDs, current.ID)
-			}
-		}
-	}
-
-	for _, folder := range leftoverFolders {
-		current, err := sm.db.GetDocument(folder.ID)
-		if err != nil || current == nil {
-			continue
-		}
-		if current.Status == "published" {
-			hasDraft, _ := sm.db.HasDraftDescendant(current.ID)
-			if hasDraft {
-				// Keep the folder locally as a draft so child drafts aren't lost
-				_ = sm.db.ClearDriveFileID(current.ID)
-				_ = sm.db.SetDocumentStatus(current.ID, "draft")
-				res.DetachedIDs = append(res.DetachedIDs, current.ID)
-			} else {
-				if err := sm.db.DeleteDocument(current.ID); err == nil {
-					res.DeletedIDs = append(res.DeletedIDs, current.ID)
-				}
-			}
-		} else {
-			if err := sm.db.ClearDriveFileID(current.ID); err == nil {
-				res.DetachedIDs = append(res.DetachedIDs, current.ID)
-			}
-		}
-	}
-
-	return res, nil
+	// Every folder was listed successfully, so anything left in run.local is
+	// no longer in the workspace on Drive: a teammate trashed or deleted it.
+	sm.reconcileMissing(tree, run)
+	return run.result, nil
 }
 
-// pullFolder syncs a single Drive folder into the local DB, then recurses into subfolders.
-func (sm *SyncManager) pullFolder(workspace *models.Workspace, driveFolderID string, localParentID string, localByDriveID map[string]*models.Document, updatedIDs *[]string) error {
+// reconcileMissing handles local documents whose Drive file was not found.
+// A subtree with no local-only work is deleted locally. A subtree that holds
+// unpublished edits is kept: its missing Drive links are cleared and the
+// pages become drafts, so publishing creates new files instead of writing
+// into a trashed one.
+func (sm *SyncManager) reconcileMissing(tree []*models.TreeNode, run *pullRun) {
+	if len(run.local) == 0 {
+		return
+	}
+	var walk func(nodes []*models.TreeNode, parentMissing bool)
+	walk = func(nodes []*models.TreeNode, parentMissing bool) {
+		for _, node := range nodes {
+			doc := node.Document
+			_, missing := run.local[doc.DriveFileID]
+			missing = missing && doc.DriveFileID != ""
+			if missing && !parentMissing {
+				if subtreeHasLocalWork(node) {
+					detachMissing(sm, node, run)
+				} else {
+					// DeleteDocument removes the whole subtree, so report
+					// every page in it: open editors, the MCP sync_pull
+					// tool and the "N pages deleted" count all match on
+					// individual page IDs, not just the top folder.
+					if err := sm.db.DeleteDocument(doc.ID); err == nil {
+						run.result.DeletedIDs = appendSubtreeIDs(run.result.DeletedIDs, node)
+					}
+				}
+				continue
+			}
+			walk(node.Children, parentMissing || missing)
+		}
+	}
+	walk(tree, false)
+}
+
+// RemoteIsNewer reports whether Drive's modifiedTime is later than the version
+// this PC last synced. It is the one comparison used by pull, the remote-update
+// check and the publish conflict check, so they never disagree about whether a
+// teammate's version is newer. It compares at millisecond precision because
+// SQLite round-trips DriveModifiedAt at that precision. There is deliberately
+// no clock-skew allowance: every write path stores Drive's own modifiedTime,
+// and a skew window would let Publish overwrite a teammate's version saved
+// inside it. A legacy value taken from this PC's clock can at worst cause one
+// extra conflict prompt (or one redundant re-download), never lost work.
+func RemoteIsNewer(remote, local time.Time) bool {
+	return remote.Truncate(time.Millisecond).After(local.Truncate(time.Millisecond))
+}
+
+// appendSubtreeIDs appends the local IDs of node and all its descendants.
+func appendSubtreeIDs(ids []string, node *models.TreeNode) []string {
+	ids = append(ids, node.Document.ID)
+	for _, c := range node.Children {
+		ids = appendSubtreeIDs(ids, c)
+	}
+	return ids
+}
+
+// subtreeHasLocalWork reports whether a node or any descendant has content
+// that exists only on this PC: a draft page (unpublished edits), or a draft
+// folder (created locally, or renamed/moved here without reaching Drive yet).
+func subtreeHasLocalWork(node *models.TreeNode) bool {
+	if node.Document.Status != "published" {
+		return true
+	}
+	for _, c := range node.Children {
+		if subtreeHasLocalWork(c) {
+			return true
+		}
+	}
+	return false
+}
+
+func detachMissing(sm *SyncManager, node *models.TreeNode, run *pullRun) {
+	doc := node.Document
+	if _, missing := run.local[doc.DriveFileID]; missing && doc.DriveFileID != "" {
+		// ClearDriveFileID also forgets drive_modified_at: the next publish
+		// creates a new Drive file instead of comparing against a dead one.
+		sm.db.ClearDriveFileID(doc.ID)
+		sm.db.SetDocumentStatus(doc.ID, "draft")
+		run.result.DetachedIDs = append(run.result.DetachedIDs, doc.ID)
+	}
+	for _, c := range node.Children {
+		detachMissing(sm, c, run)
+	}
+}
+
+// pullFolder syncs a single Drive folder into the local DB, then recurses into
+// subfolders. Any listing error aborts the pull so that files in an unlisted
+// folder are never mistaken for deleted ones.
+func (sm *SyncManager) pullFolder(run *pullRun, driveFolderID string, localParentID string) error {
+	workspace := run.workspace
 	files, err := sm.client.ListFiles(driveFolderID)
 	if err != nil {
 		return err
 	}
 
 	for _, f := range files {
+		// A page deleted on this PC whose Drive file could not be trashed yet.
+		if run.skip[f.Id] {
+			continue
+		}
+
 		isFolder := f.MimeType == "application/vnd.google-apps.folder"
 		isMd := strings.HasSuffix(strings.ToLower(f.Name), ".md")
 
-		localDoc, exists := localByDriveID[f.Id]
+		localDoc, exists := run.local[f.Id]
 
 		if !exists {
 			// New item from Drive — create locally as published
@@ -289,30 +402,35 @@ func (sm *SyncManager) pullFolder(workspace *models.Workspace, driveFolderID str
 				sm.downloadToImageCache(workspace.ID, f.Name, f.Id)
 			}
 
-			*updatedIDs = append(*updatedIDs, doc.ID)
+			run.result.UpdatedIDs = append(run.result.UpdatedIDs, doc.ID)
 
 			if isFolder {
-				if err := sm.pullFolder(workspace, f.Id, doc.ID, localByDriveID, updatedIDs); err != nil {
+				if err := sm.pullFolder(run, f.Id, doc.ID); err != nil {
 					return err
 				}
 			}
 
 		} else {
+			// Seen on Drive: not a remote deletion.
+			delete(run.local, f.Id)
+
 			// Existing item — only update if it's still published locally.
 			// If the user has made local edits (status = 'draft'), don't
 			// overwrite their work — they'll publish when ready.
 			if isMd && f.ModifiedTime != "" && localDoc.Status == "published" {
 				remoteTime, parseErr := parseDriveTime(f.ModifiedTime)
-				isNewer := parseErr == nil && (localDoc.DriveModifiedAt == nil || remoteTime.Truncate(time.Millisecond).After(localDoc.DriveModifiedAt.Truncate(time.Millisecond)))
+				isNewer := parseErr == nil && (localDoc.DriveModifiedAt == nil || RemoteIsNewer(remoteTime, *localDoc.DriveModifiedAt))
 				if isNewer {
 					content, err := sm.client.DownloadFile(f.Id)
 					if err == nil {
 						title := strings.TrimSuffix(f.Name, ".md")
 						content = RewriteImagePaths(content, workspace.ID)
-						sm.db.UpdateDocumentFromSync(localDoc.ID, title, content)
-						sm.db.SetDriveModifiedAt(localDoc.ID, remoteTime)
-						sm.db.ClearDirty(localDoc.ID)
-						*updatedIDs = append(*updatedIDs, localDoc.ID)
+						// The tree was read when the refresh started; the user
+						// may have saved an edit since. Only a page that is
+						// still published takes the Drive version.
+						if ok, _ := sm.db.UpdatePublishedFromSync(localDoc.ID, title, content, remoteTime); ok {
+							run.result.UpdatedIDs = append(run.result.UpdatedIDs, localDoc.ID)
+						}
 					}
 				}
 			}
@@ -322,25 +440,37 @@ func (sm *SyncManager) pullFolder(workspace *models.Workspace, driveFolderID str
 				sm.downloadToImageCacheIfMissing(workspace.ID, f.Name, f.Id)
 			}
 
+			// A teammate moved it to another folder. A local move that has
+			// not reached Drive yet (status draft) wins until it is published.
+			if localDoc.ParentID != localParentID && localDoc.Status == "published" {
+				sm.db.SetParentFromSync(localDoc.ID, localParentID)
+				localDoc.ParentID = localParentID
+				run.result.UpdatedIDs = append(run.result.UpdatedIDs, localDoc.ID)
+			}
+
+			// A teammate renamed the folder. A local rename that has not
+			// reached Drive yet (status draft) wins until it is published.
+			if isFolder && f.Name != localDoc.Title && localDoc.Status == "published" {
+				sm.db.UpdateDocumentFromSync(localDoc.ID, f.Name, "")
+				run.result.UpdatedIDs = append(run.result.UpdatedIDs, localDoc.ID)
+			}
+
 			if isFolder {
-				if err := sm.pullFolder(workspace, f.Id, localDoc.ID, localByDriveID, updatedIDs); err != nil {
+				if err := sm.pullFolder(run, f.Id, localDoc.ID); err != nil {
 					return err
 				}
 			}
-
-			delete(localByDriveID, f.Id)
 		}
 	}
 
 	return nil
 }
 
-// RewriteImagePaths replaces image path workspace UUIDs with the local workspace ID
-// and normalizes double-slash paths from older editor versions.
+// RewriteImagePaths points every image link form found in markdown from Drive
+// (old absolute /images/<uuid>/, double slash, new relative assets/) at this
+// PC's image cache. See images.go.
 func RewriteImagePaths(content, localWorkspaceID string) string {
-	content = strings.ReplaceAll(content, "](//images/", "](/images/")
-	content = strings.ReplaceAll(content, "](//Images/", "](/images/")
-	return imagePathRe.ReplaceAllString(content, "${1}"+localWorkspaceID+"/")
+	return LocalizeContent(content, localWorkspaceID)
 }
 
 // downloadToImageCache downloads a binary file from Drive and saves it to the local image cache.
